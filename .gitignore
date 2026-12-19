@@ -1,0 +1,16 @@
+*.apk
+*.apks
+/cases/
+*.snapinsight.db*
+annotations.db
+remote.db
+remote_media/
+thumbs/
+exports/
+SnapInsight_report.html
+__pycache__/
+*.pyc
+
+# build output (tools/build_windows.py)
+/build/
+/dist/

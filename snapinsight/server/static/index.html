@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SnapInsight — Snapchat forensic analysis</title>
+<link rel="stylesheet" href="/app.css">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="app" id="app">
+  <header class="top">
+    <div class="brand"><div class="mark" id="brandmark"></div><span>SnapInsight</span><small id="ver"></small></div>
+    <div class="search" role="search">
+      <span id="searchicon"></span>
+      <label for="q" class="sr">Search messages, people and artifacts</label>
+      <input id="q" type="search" placeholder="Jump to a person, chat or table, or search everything" autocomplete="off" spellcheck="false">
+      <kbd>Ctrl K</kbd>
+    </div>
+    <div class="spacer"></div>
+    <div class="case-chip" id="casechip"></div>
+    <div class="seg" role="group" aria-label="Time zone" id="tzseg"></div>
+    <button class="iconbtn" id="help" title="What the labels mean, and keyboard shortcuts (F1)" aria-label="Help: labels and keyboard shortcuts"></button>
+    <button class="iconbtn" id="theme" title="Switch light / dark" aria-label="Switch light or dark theme"></button>
+  </header>
+  <nav class="side" id="nav" aria-label="Sections"></nav>
+  <main id="main" tabindex="-1"></main>
+</div>
+<script src="/app.js"></script>
+<script src="/features.js"></script>
+<script src="/pages.js"></script>
+<script src="/ux.js"></script>
+<script src="/boot.js"></script>
+</body>
+</html>
