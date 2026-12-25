@@ -5,7 +5,7 @@
 **Accuracy**
 - Every import now compares its decoding with the columns Snapchat's own code filled, message by message. The counts and any difference are in *Evidence & integrity* and in the report.
 - New: `tools/verify_decoding.py` checks a case with SQLite and Google's protobuf library, without any SnapInsight code.
-- Fixed: a few snap captions were missing, such as "hi" or text with joined emoji.
+- Fixed: a few snap captions were missing, such as "hi" or text with joined emoji. `refresh <case>` adds them to existing cases.
 - Fixed: in zones with daylight saving, exports, the calendar and date filters used one offset for the whole year.
 - Fixed: date filters in Memories and Stories, sorting in People, and rare gaps in the Timeline.
 - Records and *Trace* show the stored number behind every time.

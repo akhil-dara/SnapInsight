@@ -337,7 +337,23 @@ def refresh(db) -> int:
         db.execute("update messages set text=?, summary=?, details=? where id=?",
                    (dec["text"] or r[3], dec["summary"], jdump(details), r[0]))
         n += 1
-    return n + refresh_media(db)
+    return n + refresh_text(db) + refresh_media(db)
+
+
+def refresh_text(db) -> int:
+    """Captions and group names that versions before 1.3.1 overlooked: short words that are also valid protobuf ("hi"),
+    and text with invisible characters such as joined emoji.  Text that is already there stays as it is."""
+    n = 0
+    rows = db.execute("""select id, raw, text, details from messages where raw is not null and ((text is null and kind<>'status')
+                         or (kind='status' and details like '%"group_created"%'))""").fetchall()
+    for mid, raw, text, det in rows:
+        dec = decode_message(bytes(raw), None)
+        old = json.loads(det) if det else {}
+        new = {**old, **{k: dec["details"][k] for k in ("captions", "caption_basis", "group_created") if dec["details"].get(k)}}
+        if (text or dec["text"], new) != (text, old):
+            db.execute("update messages set text=?, details=? where id=?", (text or dec["text"], jdump(new), mid))
+            n += 1
+    return n
 
 
 def refresh_media(db) -> int:

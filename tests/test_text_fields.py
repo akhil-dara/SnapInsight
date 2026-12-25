@@ -3,15 +3,18 @@
 A protobuf field does not say whether it holds a word or a nested message, so the decoder has to judge.  A short word can be
 valid protobuf by accident ("hi", "HAHA", "8888"), and emoji and many scripts contain invisible characters that Python does
 not count as printable.  Neither may make a caption or a name disappear."""
+import json
 import os
+import shutil
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from test_core import FRIEND, OWNER, fl, fv  # noqa: E402
 
 from snapinsight import case, proto  # noqa: E402
-from snapinsight.parsers import profiles, recovery  # noqa: E402
+from snapinsight.parsers import messaging, profiles, recovery  # noqa: E402
 from snapinsight.parsers.messaging import decode_message  # noqa: E402
 
 ACCIDENTAL = ["hi", "HI", "HAHA", "Haha", "8888", "XOXO", "PAPA", "Money", "1+2=3"]
@@ -43,13 +46,38 @@ class Captions(unittest.TestCase):
         self.assertEqual((d["text"], d["details"].get("captions")), (None, None))
 
 
+def group_created(name):
+    created = fl(1, fl(1, OWNER.bytes)) + fl(2, fl(1, OWNER.bytes)) + fl(2, fl(1, FRIEND.bytes)) + fl(3, name.encode())
+    return fl(2, fl(1, OWNER.bytes)) + fl(4, fv(2, 6) + fl(4, fl(8, fl(6, created)))) + fl(6, fv(1, 1700000001000))
+
+
 class GroupNames(unittest.TestCase):
     def test_the_name_given_to_a_new_group_is_kept(self):
         for name in ("Trip", "HAHA", JOINED[1]):
             with self.subTest(name):
-                created = fl(1, fl(1, OWNER.bytes)) + fl(2, fl(1, OWNER.bytes)) + fl(2, fl(1, FRIEND.bytes)) + fl(3, name.encode())
-                blob = fl(2, fl(1, OWNER.bytes)) + fl(4, fv(2, 6) + fl(4, fl(8, fl(6, created)))) + fl(6, fv(1, 1700000001000))
-                self.assertEqual(decode_message(blob, str(OWNER))["details"]["group_created"]["name"], name)
+                self.assertEqual(decode_message(group_created(name), str(OWNER))["details"]["group_created"]["name"], name)
+
+
+class ExistingCases(unittest.TestCase):
+    """A case made by an earlier version gets the text it lacks from "refresh", without a new import."""
+
+    def test_refresh_adds_what_was_missing_and_changes_nothing_else(self):
+        tmp = tempfile.mkdtemp()
+        c = case.Case(os.path.join(tmp, "case.snapinsight.db"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        self.addCleanup(c.close)
+        old = [("snap", snap_with_caption("hi"), None, "{}"), ("snap", snap_with_caption(JOINED[0]), None, '{"lens_ids": ["7"]}'),
+               ("snap", snap_with_caption("as before"), "as before", '{"captions": ["as before"]}'), ("snap", snap_with_caption(""), None, "{}"),
+               ("status", group_created("HAHA"), None, '{"status_slot": 6, "group_created": {"members": 2}}')]
+        for kind, raw, text, det in old:
+            c.db.execute("insert into messages(conv_id, kind, raw, text, details) values('c', ?, ?, ?, ?)", (kind, raw, text, det))
+        messaging.refresh(c.db)
+        got = [(t, json.loads(d)) for t, d in c.db.execute("select text, details from messages order by id")]
+        self.assertEqual([t for t, _ in got], ["hi", JOINED[0], "as before", None, None])
+        self.assertEqual([d.get("captions") for _, d in got[:4]], [["hi"], [JOINED[0]], ["as before"], None])
+        self.assertEqual(got[1][1]["lens_ids"], ["7"], "what was there stays")
+        self.assertEqual(got[4][1]["group_created"]["name"], "HAHA")
+        self.assertEqual(got[4][1]["status_slot"], 6)
 
 
 class Readable(unittest.TestCase):

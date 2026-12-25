@@ -68,7 +68,7 @@ def build_parser():
     r = sub.add_parser("report", help="write an offline HTML report")
     r.add_argument("case")
     r.add_argument("--out")
-    rf = sub.add_parser("refresh", help="re-decode an existing case's messages from its stored message bytes (shares, links, media types, voice notes, capture times)")
+    rf = sub.add_parser("refresh", help="re-decode an existing case's messages from its stored message bytes (captions, shares, links, media types, voice notes, capture times)")
     rf.add_argument("case")
     x = sub.add_parser("export", help="write an HTML export package (folder or ZIP) that opens in any browser")
     x.add_argument("case")
@@ -152,8 +152,8 @@ def main(argv=None):
         case_db = os.path.join(args.case, "case.snapinsight.db") if os.path.isdir(args.case) else args.case
         c = Case(case_db)
         n = messaging.refresh(c.db)
-        c.set_meta("decoder_refresh", "media-types-1")
-        c.custody("decoder-refresh", {"rows": n, "what": "shares, story replies, links, media types, voice notes and snap capture "
+        c.set_meta("decoder_refresh", "text-1")
+        c.custody("decoder-refresh", {"rows": n, "what": "captions, shares, story replies, links, media types, voice notes and snap capture "
                                                         "times re-decoded from the stored message bytes; evidence not read"})
         c.db.commit()
         print(f"re-decoded {n} messages")

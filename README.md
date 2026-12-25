@@ -287,6 +287,7 @@ python snapinsight.py verify <case-folder>
 python snapinsight.py report <case-folder>
 python snapinsight.py export <case-folder> --tz +05:30 --zip
 python snapinsight.py ingest <evidence> --case <case> --stages people,calls
+python snapinsight.py refresh <case-folder>          # a case made with an older version: apply newer decoding
 python snapinsight.py serve <case-folder>
 ```
 
