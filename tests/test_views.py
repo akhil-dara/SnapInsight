@@ -239,7 +239,7 @@ class Views(unittest.TestCase):
         from snapinsight import export_package
         out = os.path.join(self.tmp, "exp")
         os.makedirs(out)
-        res = export_package.build(self.case_path, out, tz_minutes=330, tz_label="test zone", make_zip=True)
+        res = export_package.build(self.case_path, out, zone=330, tz_label="test zone", make_zip=True)
         root = res["path"]
         for f in ("index.html", "people.html", "calls.html", "media.html", "integrity.html", "README.txt", "MANIFEST.sha256", "manifest.json", "assets/style.css", "assets/app.js"):
             self.assertTrue(os.path.isfile(os.path.join(root, f)), f)

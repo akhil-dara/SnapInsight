@@ -18,6 +18,7 @@ The evidence is only read.  The run is written to the case's custody log, with t
 """
 from __future__ import annotations
 
+import bisect
 import contextlib
 import datetime as dt
 import hashlib
@@ -49,16 +50,32 @@ def slug(s: str, n: int = 40) -> str:
 
 
 class Clock:
-    """All times in one zone, always with the offset written next to them; UTC beside it in the record."""
+    """All times in one zone, always with the offset that was in force written next to them; UTC beside it in the record."""
 
-    def __init__(self, tz_minutes: int = 0, label: str = "UTC"):
-        self.off = int(tz_minutes or 0)
+    def __init__(self, zone=0, label: str = "UTC"):
+        self.rules = [(0, int(zone or 0))] if not isinstance(zone, (list, tuple)) else sorted(zone)
+        self.starts = [t for t, _m in self.rules]
         self.label = label
-        sign = "+" if self.off >= 0 else "-"
-        self.suffix = "UTC" if self.off == 0 else f"UTC{sign}{abs(self.off) // 60:02d}:{abs(self.off) % 60:02d}"
+        self.used = set()
+
+    def offset(self, ms) -> int:
+        """Minutes east of UTC at that moment."""
+        return self.rules[max(0, bisect.bisect_right(self.starts, ms) - 1)][1]
+
+    @staticmethod
+    def written(minutes: int) -> str:
+        return "UTC" if not minutes else f"UTC{'+' if minutes > 0 else '-'}{abs(minutes) // 60:02d}:{abs(minutes) % 60:02d}"
+
+    @property
+    def suffix(self) -> str:
+        """The offset in force, or each of them in a zone whose clocks changed over the messages exported."""
+        used = self.used or {self.rules[-1][1]}
+        return " and ".join(self.written(m) for m in sorted(used))
 
     def _d(self, ms):
-        return dt.datetime.fromtimestamp(ms / 1000, dt.timezone.utc) + dt.timedelta(minutes=self.off)
+        off = self.offset(ms)
+        self.used.add(off)
+        return dt.datetime.fromtimestamp(ms / 1000, dt.timezone.utc) + dt.timedelta(minutes=off)
 
     def ok(self, ms) -> bool:
         return isinstance(ms, (int, float)) and 946684800000 <= ms <= 4102444800000
@@ -67,7 +84,7 @@ class Clock:
         if not self.ok(ms):
             return "—"
         d = self._d(ms)
-        return f"{d.day:02d} {MONTHS[d.month - 1]} {d.year}, {d:%H:%M:%S} {self.suffix}"
+        return f"{d.day:02d} {MONTHS[d.month - 1]} {d.year}, {d:%H:%M:%S} {self.written(self.offset(ms))}"
 
     def time(self, ms) -> str:
         return self._d(ms).strftime("%H:%M") if self.ok(ms) else ""
@@ -329,9 +346,9 @@ def record_html(pkg: Package, m: Dict[str, Any]) -> str:
     parts = m.get("_parts") or [m]
     for i, x in enumerate(parts):
         pre = f"Part {(x.get('bundle_index') or 0) + 1}: " if len(parts) > 1 else ""
-        row(pre + "Created", f"{c.full(x.get('created_ts'))}  ({Clock.utc(x.get('created_ts'))})")
+        row(pre + "Created", f"{c.full(x.get('created_ts'))}  ({Clock.utc(x.get('created_ts'))}; stored as {x.get('created_ts')})")
         if (x.get("read_ts") or 0) > 0:
-            row(pre + "First read", f"{c.full(x['read_ts'])}  ({Clock.utc(x['read_ts'])})")
+            row(pre + "First read", f"{c.full(x['read_ts'])}  ({Clock.utc(x['read_ts'])}; stored as {x['read_ts']})")
         row(pre + "Message numbers", f"server {x.get('server_message_id')} · client {x.get('client_message_id')} · record {x.get('id')}", True)
         row(pre + "State", f"{x.get('recovery_status')}" + (f" · found in {ORIGIN.get(x.get('origin'), x.get('origin'))} · confidence {x.get('confidence')}" if x.get("recovery_status") != "live" else ""))
         row(pre + "Source", x.get("source"), True)
@@ -404,13 +421,13 @@ def conversation_page(pkg: Package, conv: Dict[str, Any], rows: List[Dict[str, A
 # --------------------------------------------------------------------------------------------------- build
 def build(case_path: str, out_parent: str, conversations: Optional[Iterable[str]] = None, date_from: Optional[int] = None,
           date_to: Optional[int] = None, include_media: bool = True, include_recovered: bool = True, make_zip: bool = False,
-          tz_minutes: int = 0, tz_label: str = "UTC", examiner: str = "", progress: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
+          zone=0, tz_label: str = "UTC", examiner: str = "", progress: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
     from .server.app import Api
     say = progress or (lambda s: None)
     api = Api(case_path)
     try:
         return _build(api, case_path, out_parent, conversations, date_from, date_to, include_media, include_recovered, make_zip,
-                      tz_minutes, tz_label, examiner, say)
+                      zone, tz_label, examiner, say)
     finally:
         try:
             api.prov.close()
@@ -419,8 +436,8 @@ def build(case_path: str, out_parent: str, conversations: Optional[Iterable[str]
 
 
 def _build(api, case_path, out_parent, conversations, date_from, date_to, include_media, include_recovered, make_zip,
-           tz_minutes, tz_label, examiner, say) -> Dict[str, Any]:
-    clock = Clock(tz_minutes, tz_label)
+           zone, tz_label, examiner, say) -> Dict[str, Any]:
+    clock = Clock(zone, tz_label)
     stamp = dt.datetime.now(dt.timezone.utc)
     name = "SnapInsight_export_" + stamp.strftime("%Y%m%d_%H%M%S")
     out = os.path.join(out_parent, name)
@@ -486,7 +503,7 @@ def _build(api, case_path, out_parent, conversations, date_from, date_to, includ
             "evidence": os.path.basename(ev_path.rstrip("\\/")) or None, "evidence_seal_sha256": meta.get("evidence_seal_sha256"),
             "custody": {"entries": entries, "head_sha256": head,
                         "note": "the case's custody log as it stood when this package was written (the export entry follows it)"},
-            "owner": ov.get("owner"), "timezone": {"label": tz_label, "offset_minutes": tz_minutes, "written_as": clock.suffix},
+            "owner": ov.get("owner"), "timezone": {"label": tz_label, "written_as": clock.suffix},
             "filters": {"conversations": len(toc), "from": Clock.utc(date_from) if date_from else None, "to": Clock.utc(date_to) if date_to else None,
                         "include_media": include_media, "include_recovered": include_recovered}, "examiner": examiner,
             "counts": {"messages": total_msgs, "recovered": total_rec, "media_files": len(pkg.copied), "media_bytes": pkg.bytes_media}}

@@ -1,7 +1,8 @@
-"""The interface-flaw checker (tools/ux_audit.py) on a synthetic case, in the real desktop window.
+"""The interface-flaw checker (tools/ux_audit.py): it covers every page, and finds no error on a synthetic case.
 
-It opens a window, so it runs only when SNAPINSIGHT_GUI_TESTS=1 is set (and PySide6 is installed)."""
+The second part opens windows for several minutes, so it runs only when SNAPINSIGHT_GUI_TESTS=1 is set."""
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -11,6 +12,17 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 sys.path.insert(0, HERE)
+
+
+class Coverage(unittest.TestCase):
+    def test_every_page_of_the_section_list_is_checked(self):
+        with open(os.path.join(ROOT, "snapinsight", "server", "static", "app.js"), encoding="utf-8") as fh:
+            nav = re.search(r"const NAV = \[(.*?)\n\];", fh.read(), re.S)[1]
+        pages = re.findall(r'\["([a-z/]+)", "[^"]+", "[a-z]+"\]', nav)
+        self.assertGreater(len(pages), 18, "the section list was read")
+        with open(os.path.join(ROOT, "tools", "ux_audit.py"), encoding="utf-8") as fh:
+            routes = re.findall(r'"([^"]+)"', re.search(r"DEFAULT_ROUTES = \[(.*?)\]", fh.read(), re.S)[1])
+        self.assertEqual([p for p in pages if p not in routes], [])
 
 
 @unittest.skipUnless(os.environ.get("SNAPINSIGHT_GUI_TESTS") == "1", "set SNAPINSIGHT_GUI_TESTS=1 to run the window-based interface checks")

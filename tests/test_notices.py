@@ -85,13 +85,13 @@ class SnapRecord(unittest.TestCase):
         body = (nest((5, 1, 2), fl(1, "see you at 6".encode()))
                 + nest((5, 1, 4, 3, 2), fl(1, "see you at 6".encode()) + fl(6, b"Classic"))
                 + nest((5, 1, 4, 3, 3, 1), fl(1, b"\x01" * 18) + fv(2, 3) + fl(3, "Example Cinema".encode()))
-                + nest((11,), fv(1, 57716950937)))
+                + nest((11,), fv(1, 12345678901)))
         d = decode_message(snap(body), str(OWNER))
         self.assertEqual(d["kind"], "snap")
         self.assertEqual(d["details"]["captions"], ["see you at 6"])            # same text at two paths, kept once
         self.assertEqual(d["text"], "see you at 6")
         self.assertEqual(d["details"]["place_stickers"], [{"name": "Example Cinema", "place_ref": "01" * 18}])
-        self.assertEqual(d["details"]["lens_ids"], ["57716950937"])
+        self.assertEqual(d["details"]["lens_ids"], ["12345678901"])
         self.assertIn("Example Cinema", d["summary"])
 
     def test_plain_snap_has_no_extras(self):

@@ -56,12 +56,13 @@ def chat_message(text: str, sender=OWNER, saved=False, seen=(), created=17000000
             + fl(4, fv(2, 1) + fl(4, fl(2, fl(1, text.encode())))) + fl(6, meta))
 
 
-def snap_message(media_id="Gf9H4x90tESkpvSURQfe4"):
+def snap_message(media_id="AbCdEfGhIjKlMnOpQrStU", created=1700000001000):
     key, iv = os.urandom(32), os.urandom(16)
-    media = fl(1, fl(1, fl(19, fl(1, key) + fl(2, iv)) + fl(5, fv(1, 1080) + fv(2, 1920))))
+    # the caption is one of the short words that are valid protobuf by accident
+    media = fl(5, fl(1, fl(2, fl(1, b"HAHA")))) + fl(1, fl(1, fl(19, fl(1, key) + fl(2, iv)) + fl(5, fv(1, 1080) + fv(2, 1920))))
     refs = fl(5, fl(1, fl(2, f"https://cf-st.sc-cdn.net/o/{media_id}?x=1".encode()) + fl(3, fl(2, fl(2, media_id.encode())))))
     # real layout: payload at 4.4.11, remote media references at 4.5
-    return fl(2, fl(1, FRIEND.bytes)) + fl(4, fl(4, fl(11, media)) + refs) + fl(6, fv(1, 1700000001000)), key, iv
+    return fl(2, fl(1, FRIEND.bytes)) + fl(4, fl(4, fl(11, media)) + refs) + fl(6, fv(1, created)), key, iv
 
 
 class ProtoTests(unittest.TestCase):
@@ -94,7 +95,7 @@ class MessageDecodeTests(unittest.TestCase):
         self.assertEqual(d["kind"], "snap")
         self.assertEqual(len(d["media"]), 1)
         m = d["media"][0]
-        self.assertEqual(m["media_id"], "Gf9H4x90tESkpvSURQfe4")
+        self.assertEqual(m["media_id"], "AbCdEfGhIjKlMnOpQrStU")
         self.assertEqual(m["key_b64"], proto.b64(key))
         self.assertEqual(m["iv_b64"], proto.b64(iv))
         self.assertEqual((m["width"], m["height"]), (1080, 1920))

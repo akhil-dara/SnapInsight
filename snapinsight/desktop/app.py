@@ -17,9 +17,9 @@ import sys
 import urllib.parse
 from typing import Dict, Optional
 
-from PySide6.QtCore import (QBuffer, QByteArray, QFile, QIODevice, QObject, QProcess, QRunnable, QSettings, Qt,
+from PySide6.QtCore import (QBuffer, QByteArray, QFile, QIODevice, QMarginsF, QObject, QProcess, QRunnable, QSettings, Qt,
                             QThreadPool, QTimer, QUrl, Signal)
-from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QIcon, QKeySequence, QPainter, QPen, QPixmap
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QIcon, QKeySequence, QPageLayout, QPageSize, QPainter, QPen, QPixmap
 from PySide6.QtWebEngineCore import (QWebEnginePage, QWebEngineProfile, QWebEngineSettings, QWebEngineUrlRequestInterceptor,
                                      QWebEngineUrlRequestJob, QWebEngineUrlScheme, QWebEngineUrlSchemeHandler)
 from PySide6.QtWebEngineWidgets import QWebEngineView
@@ -138,6 +138,8 @@ class _Work(QRunnable):
 
     def run(self):
         bridge, key, method, path, params, body = self.args
+        if key not in bridge.jobs and method == "GET":
+            return                               # the page that asked has been left; nobody is waiting for this
         from ..server.app import dispatch
         api = bridge.api
         if api is None:
@@ -159,8 +161,11 @@ class Bridge(QWebEngineUrlSchemeHandler):
         super().__init__(parent)
         self.api = None
         self.jobs: Dict[int, QWebEngineUrlRequestJob] = {}
-        self.pool = QThreadPool(self)
-        self.pool.setMaxThreadCount(6)
+        self.documents: Dict[str, bytes] = {}    # pages being written as a PDF
+        self.data, self.files = QThreadPool(self), QThreadPool(self)     # a page's data never waits behind a grid of pictures
+        for pool in (self.data, self.files):
+            pool.setMaxThreadCount(4)
+            pool.setExpiryTimeout(-1)                                    # each thread keeps its open case connection
         self.done.connect(self._reply)
         self._n = 0
 
@@ -183,7 +188,10 @@ class Bridge(QWebEngineUrlSchemeHandler):
         if path.startswith("/__native/"):       # things only the desktop shell can do (video); answered by the window
             self.native.emit(key, path[len("/__native/"):], params)
             return
-        self.pool.start(_Work(self, key, method, path, params, body))
+        if path in self.documents:
+            self.answer(key, 200, "text/html", self.documents[path])
+            return
+        (self.data if path.startswith("/api/") else self.files).start(_Work(self, key, method, path, params, body))
 
     def answer(self, key, code, ctype, payload):
         self._reply(key, code, ctype, payload, {})
@@ -510,6 +518,8 @@ def show_main_window(w, selftest=False):
 
 # --------------------------------------------------------------------------- main window
 class MainWindow(QMainWindow):
+    video_found = Signal(int, str, dict)          # request key, the video on disk, the request's parameters
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle("SnapInsight")
@@ -523,6 +533,7 @@ class MainWindow(QMainWindow):
         self.viewers = []
         self.bridge = Bridge(self)
         self.bridge.native.connect(self._native)
+        self.video_found.connect(self._play)
         self.posters = None
         self.players = []
         self.guard = OfflineGuard(self)
@@ -566,10 +577,38 @@ class MainWindow(QMainWindow):
         sb.addPermanentWidget(self.s_counts)
         sb.addPermanentWidget(self.s_seal)
         sb.addPermanentWidget(self.s_net)
+        self.net_tick = QTimer(self)
+        self.net_tick.timeout.connect(self._show_network)
+        self.net_tick.start(500)
         self._enable(False)
 
     # ---- menus
     def find_in_page(self):
+        """The page's own search field where only a part of its entries is drawn (a long conversation), its text elsewhere."""
+        self.view.setFocus()
+        self.view.page().runJavaScript("typeof findHere === 'function' && findHere()", 0, lambda own: None if own else self._find_text())
+
+    def select_all(self):
+        """Everything on the page, also what is not drawn yet; in a field, the text of the field."""
+        act = lambda: self.view.page().triggerAction(QWebEnginePage.WebAction.SelectAll)
+        self.view.page().runJavaScript("/^(INPUT|TEXTAREA)$/.test((document.activeElement || {}).tagName || '')", 0,
+                                       lambda field: act() if field else self._ask("wholePage()", lambda _: act()))
+
+    def _ask(self, promise, then):
+        """Hand the value of one of the page's promises to `then` (runJavaScript only returns what is there at once)."""
+        page = self.view.page()
+        self._asked = getattr(self, "_asked", 0) + 1
+        key = f"window.__ask{self._asked}"
+
+        def look(answer):
+            if answer:                                   # JSON text once it is there; only plain values come out of a page
+                page.runJavaScript(f"delete {key}")
+                then(json.loads(answer))
+            else:
+                QTimer.singleShot(50, lambda: page.runJavaScript(key, 0, look))
+        page.runJavaScript(f"({promise}).then(v => {{ {key} = JSON.stringify(v ?? null); }}, e => {{ console.error(e); {key} = 'null'; }}); 0", 0, look)
+
+    def _find_text(self):
         from PySide6.QtWidgets import QInputDialog
         text, ok = QInputDialog.getText(self, "Find on this page", "Text to find (F3 for the next match):", text=getattr(self, "_find", ""))
         if ok:
@@ -581,7 +620,8 @@ class MainWindow(QMainWindow):
         if shortcut:
             a.setShortcut(QKeySequence(shortcut))
         a.setCheckable(checkable)
-        a.triggered.connect(slot)
+        # Qt passes the action's checked state along; only a checkable action means something by it.
+        a.triggered.connect(slot if checkable else lambda *_: slot())
         menu.addAction(a)
         return a
 
@@ -604,7 +644,7 @@ class MainWindow(QMainWindow):
         ed = mb.addMenu("&Edit")
         WA = QWebEnginePage.WebAction
         self._act(ed, "&Copy", lambda: self.view.page().triggerAction(WA.Copy), "Ctrl+C")
-        self._act(ed, "Select &all", lambda: self.view.page().triggerAction(WA.SelectAll), "Ctrl+A")
+        self._act(ed, "Select &all", self.select_all, "Ctrl+A")
         ed.addSeparator()
         self._act(ed, "&Find on this page…", self.find_in_page, "Ctrl+F")
         self._act(ed, "Find &next", lambda: self.view.findText(getattr(self, "_find", "")), "F3")
@@ -680,6 +720,9 @@ class MainWindow(QMainWindow):
         except Exception as e:
             QMessageBox.critical(self, "The case could not be opened", f"{e}\n\nThe file may be from a different tool or be damaged.")
             return
+        if not self._leave_download("Opening another case"):
+            api.prov.close()
+            return
         self.close_case(show_welcome=False)
         self.bridge.api = api
         self.case_dir = os.path.dirname(os.path.abspath(db))
@@ -709,7 +752,32 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
+    def _confirm_leaving_download(self, what: str) -> bool:
+        box = QMessageBox(QMessageBox.Icon.Question, "A download is running", "Media is still being downloaded from Snapchat's servers.", parent=self)
+        box.setInformativeText(f"{what} stops the download. Every file already fetched is kept, and the rest can be continued later.")
+        stop = box.addButton("Stop the download", QMessageBox.ButtonRole.AcceptRole)
+        box.setDefaultButton(box.addButton("Keep downloading", QMessageBox.ButtonRole.RejectRole))
+        box.exec()
+        return box.clickedButton() is stop
+
+    def _leave_download(self, what: str) -> bool:
+        """True when the case may be left: no download is running, or the examiner chose to stop it and it has ended
+        and logged its end.  Without this a run would go on unseen, or be cut off without a word in the custody log."""
+        api = self.bridge.api
+        if api is None or not api.downloading:
+            return True
+        if not self._confirm_leaving_download(what):
+            return False
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            api.stop_download(20)
+        finally:
+            QApplication.restoreOverrideCursor()
+        return True
+
     def close_case(self, show_welcome=True):
+        if show_welcome and not self._leave_download("Closing the case"):
+            return
         api, self.bridge.api = self.bridge.api, None
         if api is not None:
             try:
@@ -727,8 +795,14 @@ class MainWindow(QMainWindow):
             self._enable(False)
 
     def closeEvent(self, e):
+        if not self._leave_download("Closing the window"):
+            e.ignore()
+            return
         for w in list(getattr(self, "players", [])):
             w.close()
+        if self.posters is not None:
+            self.posters.close()
+            self.posters = None
         self.close_case(show_welcome=False)
         super().closeEvent(e)
 
@@ -769,27 +843,38 @@ class MainWindow(QMainWindow):
             QDesktopServices.openUrl(QUrl.fromLocalFile(path))
             self.bridge.answer(key, 200, "application/json", b'{"ok": true}')
             return
-        from .media import PosterMaker, VideoPlayer
-        path = self._resolve_media(params)
-        if not path or not os.path.isfile(path):
-            self.bridge.answer(key, 404, "text/plain", b"not found")
-            return
-        if action == "play":
-            title = os.path.basename(urllib.parse.unquote(params.get("u") or path))[-60:] or "Video"
-            w = VideoPlayer(path, params.get("title") or title, app_icon())
-            self.players.append(w)
-            w.destroyed.connect(lambda _=None, x=w: self.players.remove(x) if x in self.players else None)
-            w.show()
-            w.raise_()
-            self.bridge.answer(key, 200, "application/json", b'{"ok": true}')
-        elif action == "poster":
-            if self.posters is None:
-                self.posters = PosterMaker(self)
-            api = self.bridge.api
-            self.posters.request(path, api.thumb_dir, lambda out, k=key: self.bridge.answer(
-                k, 200 if out else 404, "image/jpeg", ("file", out) if out else b""))
-        else:
+        if action not in ("play", "poster"):
             self.bridge.answer(key, 404, "text/plain", b"unknown")
+            return
+        if self.posters is None:
+            from .media import PosterMaker
+            self.posters = PosterMaker(self)
+        self.bridge.files.start(lambda: self._find_video(key, action, params))
+
+    def _find_video(self, key, action, params):
+        """Runs beside the window: finding a video can mean taking it out of a recovered bundle first."""
+        api, path = self.bridge.api, None
+        try:
+            path = self._resolve_media(params)
+        except Exception:
+            pass                                 # answered as "not found" below
+        if not path or not os.path.isfile(path):
+            self.bridge.done.emit(key, 404, "text/plain", b"not found", {})
+        elif action == "play":
+            self.video_found.emit(key, path, params)
+        else:
+            self.posters.request(path, api.thumb_dir, lambda out: self.bridge.answer(
+                key, 200 if out else 404, "image/jpeg", ("file", out) if out else b""), wanted=lambda: key in self.bridge.jobs)
+
+    def _play(self, key, path, params):
+        from .media import VideoPlayer
+        title = os.path.basename(urllib.parse.unquote(params.get("u") or path))[-60:] or "Video"
+        w = VideoPlayer(path, params.get("title") or title, app_icon())
+        self.players.append(w)
+        w.destroyed.connect(lambda _=None, x=w: self.players.remove(x) if x in self.players else None)
+        w.show()
+        w.raise_()
+        self.bridge.answer(key, 200, "application/json", b'{"ok": true}')
 
     # ---- view helpers
     def js(self, code):
@@ -805,8 +890,16 @@ class MainWindow(QMainWindow):
 
     def _blocked(self, host):
         self.blocked += 1
-        self.s_net.setText(f"Network off · {self.blocked} outside request(s) refused")
         self.s_net.setToolTip("Last refused: " + host)
+        self._show_network()
+
+    def _show_network(self):
+        """The label in the status bar: the network is off unless the examiner's download is running."""
+        api = self.bridge.api
+        text = ("Network in use: downloading from Snapchat's servers" if api is not None and api.downloading
+                else f"Network off · {self.blocked} outside request(s) refused" if self.blocked else "Network off")
+        if self.s_net.text() != text:
+            self.s_net.setText(text)
 
     def new_viewer(self):
         v = QWebEngineView()
@@ -853,8 +946,32 @@ class MainWindow(QMainWindow):
     def save_pdf(self):
         path, _ = QFileDialog.getSaveFileName(self, "Save this page as PDF", os.path.join(self.case_dir, "SnapInsight_page.pdf"), "PDF (*.pdf)")
         if path:
-            self.view.page().printToPdf(path)
-            self.statusBar().showMessage(f"Writing {os.path.basename(path)}…", 6000)
+            self.statusBar().showMessage(f"Writing {os.path.basename(path)}…")
+            self._ask("pageDocument(false).then(d => d.html)", lambda html: self._print(html, path))
+
+    def _print(self, html, path):
+        """Write a document as a PDF, from memory and beside the window: the page on the screen stays as it is."""
+        name = os.path.basename(path)
+        if not html:
+            self.statusBar().showMessage(f"{name} could not be written", 8000)
+            return
+        page = QWebEnginePage(self.profile, self)
+        page.settings().setAttribute(QWebEngineSettings.WebAttribute.JavascriptEnabled, False)
+        self._asked += 1
+        address = f"/__print/{self._asked}"
+
+        def written(_path, ok):
+            self.bridge.documents.pop(address, None)
+            page.deleteLater()
+            self.statusBar().showMessage(f"{name} written" if ok else f"{name} could not be written", 8000)
+
+        def loaded(ok):
+            sheet = QPageLayout(QPageSize(QPageSize.PageSizeId.A4), QPageLayout.Orientation.Portrait, QMarginsF(12, 12, 12, 14), QPageLayout.Unit.Millimeter)
+            page.printToPdf(path, sheet) if ok else written(path, False)
+        self.bridge.documents[address] = html.encode("utf-8")
+        page.pdfPrintingFinished.connect(written)
+        page.loadFinished.connect(loaded)
+        page.load(QUrl(ORIGIN + address))
 
     def verify(self):
         dlg = QDialog(self)

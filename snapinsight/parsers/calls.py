@@ -11,8 +11,7 @@ module (two copies exist, one per UI-runtime cache folder)::
 The app deletes entries after a time-to-live (``callLogEntryTtlDays`` in the
 module's config), so the live table is often empty while the write-ahead log
 still holds earlier pages.  This stage therefore reads the live rows *and*
-carves every WAL generation; on the reference dataset the live table held
-0 rows and 34 distinct calls were recovered from the WAL.
+carves every WAL generation.
 
 Payload = protobuf ``snapchat.calling.CallLogEntry``.  Field NAMES are read
 from the app's own module (assets/talk_call_log.valdimodule, zstd): callId,
@@ -20,16 +19,18 @@ conversationId, startTime, leaveTime, direction {incoming, outgoing},
 media {audio, video}, result {success, missed}.  Field NUMBERS are tied to
 the names by the data:
 
-  1  startTime (ms)   == the startTime column on 40/40 recovered copies      DATA
+  1  startTime (ms)   == the startTime column                                DATA
   2  leaveTime (ms)   >= startTime on every copy                             DATA
-  3  callId           == the callId column on 40/40                          DATA
-  7  conversationId   == the conversationId column on 40/40                  DATA
+  3  callId           == the callId column                                   DATA
+  7  conversationId   == the conversationId column                           DATA
   6  result           1 = success, 2 = missed: every call longer than 60 s
                       has 1, every 2 lasted <= 60 s (ringing only)           DATA
   4  direction        1 = incoming, 2 = outgoing: all zero-length calls (the
                       owner never joined) have 1; every 2 has a ring time    DATA
-  5  media            1 = audio, 2 = video: order of the app's enum; only two
-                      examples of 2, so this one is an inference             INFER
+  5  media            1 = audio, 2 = video: order of the app's enum; video
+                      is rare, so this one is an inference                   INFER
+
+Fields 1, 3 and 7 are compared with their columns again on every case (crosscheck.py).
 
 Missed-call status messages (arroyo content types "missed audio/video call")
 are ordinary messages and are handled by the messaging stage.
@@ -40,7 +41,7 @@ import uuid
 from collections import Counter
 from typing import Dict, List, Optional
 
-from .. import proto
+from .. import crosscheck, proto
 from ..case import jdump
 from ..sqlite_forensics import RecordCarver, open_copy
 
@@ -91,6 +92,7 @@ def parse(ctx) -> Dict:
             peers[cid] = []
     calls: Dict[str, Dict] = {}
     sync_rows = []
+    check = crosscheck.Calls()
     dbs = [r for r in ctx.files if r.endswith("/CallLog.db") and ctx.files[r].get("magic") == "sqlite"]
     for rel in sorted(dbs):
         full = ctx.path(rel)
@@ -123,6 +125,8 @@ def parse(ctx) -> Dict:
             continue
         for row, status, origin, source, conf in found:
             p = decode_payload(row.get("payload"))
+            if p:
+                check.add({**row, "callId": _uuid(row.get("callId")), "conversationId": _uuid(row.get("conversationId"))}, p, owner, source)
             cid = _uuid(row.get("callId")) or p.get("call_id")
             if not cid:
                 st["rejected_no_call_id"] += 1
@@ -179,6 +183,9 @@ def parse(ctx) -> Dict:
     case.add_artifact("call_log_sync", "Call log sync state", "Calls", sync_rows,
                       "When each copy of the call log last synchronised with Snapchat's servers.",
                       "files/*/sqlite/*/CallLog.db:CallLogSyncToken", "SCHEMA")
+    case.set_meta(crosscheck.KEY + check.id, check.result())
+    if check.records:
+        ctx.log(check.sentence())
     case.commit()
     st["databases"] = len(dbs)
     ctx.log(f"calls: {dict(st)}")

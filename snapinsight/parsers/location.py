@@ -1,8 +1,8 @@
 """Snap Map and every coordinate in the extraction.
 
-Sources (via ext/stories_map_location.py, each verified on the reference data):
+Sources (via ext/stories_map_location.py):
 memories capture points, coordinates inside received snaps (message_content
-4.4.11.25.3/.4, valid on 236/236 snaps), carved snaps, creative-tools feed
+4.4.11.25.3/.4), carved snaps, creative-tools feed
 requests, MixerLocationStore.proto (last device location), Snap Map tile and
 viewport cache (areas viewed, NOT device position), ghost-mode settings.
 """

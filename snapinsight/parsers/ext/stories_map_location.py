@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-stories_map_location_extract.py -- Snapchat Android (14.36.1.0 / 334322) extractor for
+Stories, Discover, Snap Map and locations: readers for
   * Stories (main.db Story / StorySnap / Snap / MobStoryMetadata / PostableStory / SendToLastSnapRecipients ...)
   * Discover / Spotlight consumption (simple_db_helper.db PlaybackSnapView, StoryInteractionSignals, ...)
   * Snap Map + every location artifact (feature DB ShareLocationPreferences..., files/mbgl-offline.db,
@@ -11,7 +11,7 @@ Every function takes `root` = path of a com.snapchat.android folder (or a scratc
 and returns list[dict]; every dict carries `_source` ('relpath:table:rowid' or 'relpath:offset').
 
 SQLite databases are NEVER opened in place: the db + -wal + -shm are copied to a private temp dir first.
-Stdlib only.  Author: stories_map_location investigator.
+Standard library only.
 """
 import atexit
 import base64
@@ -457,7 +457,7 @@ def _wal_query_history(root, relpath, sql):
 
 
 # ----------------------------------------------------------------------------------------------------------
-# enums (APK class paths noted in the findings .md)
+# enums
 # ----------------------------------------------------------------------------------------------------------
 STORY_KIND = {0: 'FRIEND', 1: 'GROUP', 2: 'MY', 3: 'MY_OVERRIDDEN_PRIVACY', 4: 'OFFICIAL', 5: 'OUR',
               6: 'BUSINESS', 7: 'DISCOVER', 8: 'USER_SHARE', 9: 'THIRD_PARTY_APP', 10: 'SPOTLIGHT',
@@ -894,7 +894,7 @@ def discover_story_snaps(root):
 
 
 def sqlite_freelist_stats(root, relpath=SDB):
-    """header page_size / page_count / freelist (explains 383 MB simple_db_helper.db)."""
+    """Page size, page count and free pages from the header: how much of the file is deleted space."""
     p = os.path.join(root, *relpath.split('/'))
     if not os.path.isfile(p):
         return []

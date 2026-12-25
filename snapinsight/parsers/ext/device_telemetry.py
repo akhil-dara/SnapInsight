@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-device_telemetry_extract.py - Snapchat Android (14.36.x) device telemetry / usage / settings extractors.
+Device telemetry, usage and settings: readers for the stores listed below.
 
 Scope: notifications, RTUS cache, Blizzard analytics queue, startup journal, conversation "turn" events,
 send-to timestamps, settings (shared_prefs + core.db Preferences + misc), permissions, memories search
@@ -18,6 +18,8 @@ extending defpackage.t491, `int e()` = payload id, `g(Map)` = field names, `a(Ma
 """
 import os, sys, json, sqlite3, shutil, tempfile, struct, base64, uuid, datetime, re, hashlib, collections
 import xml.etree.ElementTree as ET
+
+from ...proto import readable
 
 # ----------------------------------------------------------------------------------------------
 # generic helpers
@@ -243,7 +245,7 @@ def pb_str(e):
         return None
     try:
         s = b.decode('utf-8')
-        if s and all(ch.isprintable() or ch in '\r\n\t' for ch in s):
+        if s and readable(s):
             return s
     except Exception:
         pass

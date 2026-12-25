@@ -14,6 +14,8 @@ import re
 import sqlite3
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
+from . import proto
+
 SCHEMA = r"""
 PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
@@ -44,6 +46,7 @@ CREATE TABLE IF NOT EXISTS messages(
   raw BLOB, source TEXT, captured_ts INTEGER);
 CREATE INDEX IF NOT EXISTS ix_msg_conv ON messages(conv_id, created_ts);
 CREATE INDEX IF NOT EXISTS ix_msg_sender ON messages(sender_id);
+CREATE INDEX IF NOT EXISTS ix_msg_ts ON messages(created_ts);
 CREATE TABLE IF NOT EXISTS message_media(
   id INTEGER PRIMARY KEY, message_id INTEGER, idx INTEGER, media_id TEXT, url TEXT,
   key_b64 TEXT, iv_b64 TEXT, width INTEGER, height INTEGER, file_relpath TEXT, file_type TEXT,
@@ -101,7 +104,7 @@ def _json_default(o):
         b = bytes(o)
         try:
             s = b.decode("utf-8")
-            if s.isprintable():
+            if proto.readable(s):
                 return s
         except UnicodeDecodeError:
             pass
@@ -201,7 +204,7 @@ class Case:
     def __init__(self, path: str):
         self.path = path
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-        self.db = sqlite3.connect(path)
+        self.db = sqlite3.connect(path, timeout=60)       # another job may be writing to the case
         self.db.executescript(SCHEMA)
         # columns added after 1.0: keep older case files usable
         have = {r[1] for r in self.db.execute("pragma table_info(users)")}
@@ -215,6 +218,7 @@ class Case:
         if "media_type" not in {r[1] for r in self.db.execute("pragma table_info(message_media)")}:
             self.db.execute("alter table message_media add column media_type TEXT")  # photo / video / audio ... (1.3)
         self.db.execute("create index if not exists ix_msg_captured on messages(captured_ts)")
+        self.db.execute("create index if not exists ix_msg_ts on messages(created_ts)")
 
     # ------------------------------------------------------------------ meta
     def set_meta(self, key: str, value: Any):
@@ -233,20 +237,33 @@ class Case:
         logged, the anchor is back-filled from the chain as it stands (and that is itself logged)."""
         if not self._anchoring and not read_anchor_file(self.anchor_path):
             self._backfill_anchor()
-        prev = self.db.execute("select hash from custody order by seq desc limit 1").fetchone()
-        prev_h = prev[0] if prev else "0" * 64
-        ts = now_iso()
         d = detail if isinstance(detail, str) else jdump(detail)
-        h = hashlib.sha256(f"{prev_h}|{ts}|{action}|{d}".encode("utf-8")).hexdigest()
-        cur = self.db.execute("insert into custody(ts,action,detail,prev_hash,hash) values(?,?,?,?,?)",
-                              (ts, action, d, prev_h, h))
+        # Two jobs may log at the same moment (an export ending while a download runs).  Reading the last hash and
+        # appending the new entry happen under one write lock, or both entries would follow the same one.
         self.db.commit()
-        n = self.db.execute("select count(*) from custody").fetchone()[0]
-        try:                     # the anchor: one line per entry, appended outside the case database
+        self.db.execute("begin immediate")
+        try:
+            prev = self.db.execute("select hash from custody order by seq desc limit 1").fetchone()
+            prev_h = prev[0] if prev else "0" * 64
+            ts = now_iso()
+            h = hashlib.sha256(f"{prev_h}|{ts}|{action}|{d}".encode("utf-8")).hexdigest()
+            self.db.execute("insert into custody(ts,action,detail,prev_hash,hash) values(?,?,?,?,?)",
+                            (ts, action, d, prev_h, h))
+            n = self.db.execute("select count(*) from custody").fetchone()[0]
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
+        # The anchor: one numbered line per entry, appended outside the case database.  Written after the commit, so it
+        # never names an entry that does not exist; the lock only keeps two writers from appending at the same moment.
+        try:
+            self.db.execute("begin immediate")
             with open(self.anchor_path, "a", encoding="utf-8") as fh:
                 fh.write(f"{n}\t{ts}\t{action}\t{h}\n")
-        except OSError:
+        except (OSError, sqlite3.Error):
             pass
+        finally:
+            self.db.rollback()
 
     _anchoring = False
 

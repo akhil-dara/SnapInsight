@@ -6,7 +6,7 @@ Every row SnapInsight produces carries a source string such as::
     databases/arroyo.db:WAL frame 1203 (page 88, stale generation) cell@0x1f4
     databases/arroyo.db:freelist page 231 cell@0x3c0
     databases/arroyo.db:page 97 free space @0xa10
-    files/native_content_manager/.../0036aa95fdac57e4831dcf1ea5ddf105
+    files/native_content_manager/.../<cache key>
 
 ``resolve`` turns that into something an examiner can check by hand: the
 evidence file with its intake hashes, the raw row re-read from a private copy

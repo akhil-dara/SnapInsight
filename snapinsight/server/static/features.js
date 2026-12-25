@@ -50,7 +50,8 @@ async function provSheet(source) {
       kids.push(h("div", null, h("h4", { class: "lbl" }, `Raw record, re-read from the evidence${p.raw.rows.length > 1 ? " (one of " + p.raw.rows.length + ")" : ""}`),
         h("div", { class: "tablewrap", style: "max-height:340px" }, h("table", { class: "t rawrow" }, h("tbody", null, row.map(c =>
           h("tr", { class: c.col === p.column ? "sel" : null }, h("td", { class: "mono", style: "width:38%" }, c.col),
-            h("td", { class: "wrap" + (c.blob ? " mono" : "") }, c.v === null ? h("span", { class: "faint" }, "NULL") : String(c.v), c.blob ? h("span", { class: "faint" }, ` (${fmtN(c.blob)} bytes)`) : null, c.masked ? h("span", { class: "chip warn", style: "margin-left:6px" }, "masked") : null)))))),
+            h("td", { class: "wrap" + (c.blob ? " mono" : "") }, c.v === null ? h("span", { class: "faint" }, "NULL") : String(c.v), c.blob ? h("span", { class: "faint" }, ` (${fmtN(c.blob)} bytes)`) : null, c.masked ? h("span", { class: "chip warn", style: "margin-left:6px" }, "masked") : null,
+              (t => t ? h("div", { class: "faint epoch" }, "= ", fmtTs(t.ms), " · ", h("span", { class: "mono" }, isoTs(t.ms)), ` · ${t.unit}`) : null)(c.blob || c.masked ? null : storedTime(c.col, c.v)))))))),
         h("p", { class: "faint", style: "font-size:12px;margin:6px 0 0" }, "The database was " + p.raw.how + ".")));
     }
   }
@@ -76,12 +77,10 @@ function relChip(st) {
   const s = st || "—";
   return h("span", { class: "chip" + (/mutual/i.test(s) ? " ok" : /block/i.test(s) ? " warn" : /owner$/i.test(s) ? " accent" : "") }, s);
 }
-function birthdaySort(u) { return u.birthday_month ? u.birthday_month * 100 + (u.birthday_day || 0) : 9999; }
 async function vPeople(args) {
   if (args[0] !== undefined && args[0] !== "") PEOPLE.tab = args[0];
   const tab = REL_TABS.find(t => t[0] === PEOPLE.tab) || REL_TABS[0];
-  const PAGE = 300;
-  const fetchPeople = offset => api("/api/people", { status: tab[2] || "", scope: tab[0] === "all" ? "all" : "", has: PEOPLE.has, q: PEOPLE.q, limit: PAGE, offset });
+  const fetchPeople = offset => api("/api/people", { status: tab[2] || "", scope: tab[0] === "all" ? "all" : "", has: PEOPLE.has, q: PEOPLE.q, sort: PEOPLE.sort, limit: portion(offset), offset });
   let data = await fetchPeople(0);
   let rowsAll = data.people;
   const count = st => (data.statuses.find(s => s.s === st) || { n: 0 }).n;
@@ -92,14 +91,12 @@ async function vPeople(args) {
   const info = h("span", { class: "faint", style: "font-size:12.5px", role: "status" });
   const more = h("div");
   const mkMore = () => more.replaceChildren(rowsAll.length ? autoMore({ total: data.matched, noun: "people", count: () => rowsAll.length,
-    load: async () => { const next = await fetchPeople(rowsAll.length); rowsAll = rowsAll.concat(next.people); render(); return next.people.length; } }) : "");
-  const render = () => {
-    let rows = rowsAll;
-    if (PEOPLE.sort === "name") rows = [...rows].sort((a, b) => (a.display_name || a.username || "~").localeCompare(b.display_name || b.username || "~"));
-    else if (PEOPLE.sort === "birthday") rows = [...rows].sort((a, b) => birthdaySort(a) - birthdaySort(b));
-    else if (PEOPLE.sort === "messages") rows = [...rows].sort((a, b) => b.messages_sent - a.messages_sent);
+    load: async () => { const next = await fetchPeople(rowsAll.length); rowsAll = rowsAll.concat(next.people); render(next.people); return next.people.length; } }) : "");
+  const render = added => {                             // the people just fetched, or the list from its start
+    const rows = rowsAll;
     info.textContent = `Showing ${fmtN(rows.length)} of ${fmtN(data.matched)}` + (PEOPLE.q ? ` that match “${PEOPLE.q}” (the filter searches all ${fmtN(data.total)} people in the case)` : "");
-    tbody.replaceChildren(...rows.map(u => {
+    if (!added) tbody.replaceChildren();
+    tbody.append(...(added || rows).map(u => {
       const go = () => { location.hash = "#/person/" + u.user_id; };
       return h("tr", { class: "clickable", onclick: go },
         h("td", null, h("div", { class: "pcell" }, avatar(u.display_name || u.username, u.user_id, false, u.avatar_relpath),
@@ -116,7 +113,7 @@ async function vPeople(args) {
   let timer = null;
   const input = h("input", { class: "field", type: "search", placeholder: "Filter by name, username or ID", value: PEOPLE.q, "aria-label": "Filter people", style: "width:260px",
     oninput: e => { PEOPLE.q = e.target.value.trim(); clearTimeout(timer); timer = setTimeout(async () => { const q = PEOPLE.q; const d2 = await fetchPeople(0); if (q !== PEOPLE.q) return; data = d2; rowsAll = d2.people; render(); mkMore(); }, 220); } });
-  const sort = h("select", { class: "field", "aria-label": "Sort", onchange: e => { PEOPLE.sort = e.target.value; render(); } },
+  const sort = h("select", { class: "field", "aria-label": "Sort", onchange: e => { PEOPLE.sort = e.target.value; route(); } },
     [["recent", "Most recently added"], ["name", "Name"], ["messages", "Most messages"], ["birthday", "Birthday (calendar order)"]].map(([v, l]) => h("option", { value: v, selected: PEOPLE.sort === v }, "Sort: " + l)));
   const has = h("select", { class: "field", "aria-label": "Only people with", onchange: e => { PEOPLE.has = e.target.value; route(); } },
     h("option", { value: "" }, "Anyone"), h("option", { value: "picture", selected: PEOPLE.has === "picture" }, `With a picture on the device (${fmtN(data.with_picture)})`),
@@ -227,19 +224,19 @@ async function vPerson(args) {
               o.recv_snaps_pending_live ? [h("dt", null, "Not opened"), h("dd", null, h("a", { href: "#/chats/" + (d.direct || [])[0], onclick: () => { CHAT.unopened = true; } }, `${fmtN(o.recv_snaps_pending_live)} of their snaps`), o.oldest_pending ? ` · the oldest from ${fmtDate(o.oldest_pending)}` : "")] : null,
               o.sent_snaps ? [h("dt", null, `${first} opened the owner's`), h("dd", null, `${fmtN(o.sent_snaps_open)} of ${fmtN(o.sent_snaps)}`, o.sent_snaps_median_s != null ? h("span", { class: "faint" }, ` · usually ${durShort(o.sent_snaps_median_s)} after`) : null,
                 o.last_their_open ? h("div", { class: "faint", style: "font-size:12px" }, "last opened " + fmtTs(o.last_their_open, false)) : null)] : null,
-              h("dt", null, "How this is known"), h("dd", { class: "faint", style: "font-size:12px" }, "Each message stores when it was first read and who has seen it. On this evidence the two agree on every snap. ", basis("DATA"))); })(),
+              h("dt", null, "How this is known"), h("dd", { class: "faint", style: "font-size:12px" }, "Each message stores when it was first read and who has seen it. ", h("a", { href: "#/evidence" }, "How often the two agree in this case"), " ", basis("DATA"))); })(),
           h("dl", { class: "kv", style: "margin-top:12px" }, h("dt", null, "Saved in chat"), h("dd", null, fmtN(ex.saved || 0)), h("dt", null, "Media still on device"), h("dd", null, fmtN(ex.media_on_device || 0)),
             h("dt", null, "First / latest"), h("dd", null, sent.first_ts ? fmtDate(sent.first_ts) + " to " + fmtDate(sent.last_ts) : "—")))),
         h("div", { class: "panel" }, h("div", { class: "ph" }, h("h3", null, "When they exchange messages")), h("div", { class: "pb" }, actBox)))));
-    api("/api/analytics", { uid, tzmin: tzOffsetMin() }).then(a => actBox.replaceChildren(hourGrid(a.grid), h("div", { style: "margin-top:14px" }, heatmap(a.days.map(x => ({ d: x.d, n: x.n, rec: x.rec })))),
+    api("/api/analytics", { uid, tz: tzRules() }).then(a => actBox.replaceChildren(hourGrid(a.grid), h("div", { style: "margin-top:14px" }, heatmap(a.days.map(x => ({ d: x.d, n: x.n, rec: x.rec })))),
       a.peak ? h("p", { class: "faint", style: "font-size:12px;margin:6px 0 0" }, `Busiest day together: ${a.peak.d} (${fmtN(a.peak.n)} messages). ${fmtN(a.totals.active_days)} days with messages.`) : null)).catch(e => actBox.replaceChildren(h("div", { class: "err" }, e.message)));
   }
   // calls
   if (d.calls && d.calls.length) parts.push(sec("calls", "Calls", d.calls.length, h("div", { class: "tablewrap", style: "max-height:360px" }, h("table", { class: "t" },
     h("thead", null, h("tr", null, h("th", null, "Started"), h("th", null, "Direction"), h("th", null, "Type"), h("th", null, "Outcome"), h("th", { class: "num" }, "Duration"), h("th", null, "State"), h("th", null, "Source"))),
-    h("tbody", null, d.calls.map(c => h("tr", null, h("td", { class: "nowrap" }, fmtTs(c.start_ts)), h("td", null, c.direction || "?"), h("td", null, c.media || "?"),
+    bodyOf(d.calls, c => h("tr", null, h("td", { class: "nowrap" }, fmtTs(c.start_ts)), h("td", null, c.direction || "?"), h("td", null, c.media || "?"),
       h("td", null, h("span", { class: "chip " + (c.result === "answered" ? "ok" : "warn") }, c.result === "missed" ? (c.direction === "outgoing" ? "Not answered" : "Missed") : "Answered")),
-      h("td", { class: "num" }, durText(c.duration_s)), h("td", null, c.status !== "live" ? h("span", { class: "stamp" }, "RECOVERED") : "live"), h("td", null, provBtn(c.source)))))))));
+      h("td", { class: "num" }, durText(c.duration_s)), h("td", null, c.status !== "live" ? h("span", { class: "stamp" }, "RECOVERED") : "live"), h("td", null, provBtn(c.source))))))));
   // connections
   const shared = d.conversations.filter(c => c.size > 2 || c.kind === "Group");
   const mutualStatus = /mutual/i.test(u.friend_status || "");
@@ -295,20 +292,20 @@ async function vPerson(args) {
       h("div", { style: "display:flex;gap:8px;margin:0 0 8px" }, h("button", { class: "btn sm", onclick: savePath }, icon("download"), "Path (KML)"),
         h("a", { class: "btn sm", href: "#/map" }, icon("map"), "All places")),
       h("div", { class: "tablewrap", style: "max-height:380px" }, h("table", { class: "t" }, h("thead", null, h("tr", null, h("th", null, "Time"), h("th", null, "Place"), h("th", null, "Latitude, longitude"), h("th", null, "Kind"), h("th", null, "Source"))),
-        h("tbody", null, d.places.map(p => h("tr", null, h("td", { class: "nowrap" }, fmtTs(p.ts)),
+        bodyOf(d.places, p => h("tr", null, h("td", { class: "nowrap" }, fmtTs(p.ts)),
           h("td", null, p.place_name || h("span", { class: "faint" }, "unnamed"), p.place_basis ? [" ", basis(p.place_basis)] : null),
           h("td", { class: "mono" }, p.lat != null && p.lon != null ? (+p.lat).toFixed(6) + ", " + (+p.lon).toFixed(6) : "—",
             p.area ? h("div", { class: "faint", style: "font-family:var(--sans);font-size:11.5px" }, "≈ " + p.area) : null),
-          h("td", null, p.kind, p.sent_to > 1 ? h("div", { class: "faint", style: "font-size:11.5px" }, `sent to ${fmtN(p.sent_to)} chats`) : null), h("td", null, provBtn(p.source)))))))));
+          h("td", null, p.kind, p.sent_to > 1 ? h("div", { class: "faint", style: "font-size:11.5px" }, `sent to ${fmtN(p.sent_to)} chats`) : null), h("td", null, provBtn(p.source))))))));
   }
   if (d.notifications.length) parts.push(sec("notifications", "Notifications about them", d.notifications.length, h("div", { class: "tablewrap", style: "max-height:320px" }, h("table", { class: "t" },
     h("thead", null, h("tr", null, h("th", null, "Received"), h("th", null, "Type"), h("th", null, "Title"), h("th", null, "Message still stored"), h("th", null, "Source"))),
-    h("tbody", null, d.notifications.map(n => h("tr", null, h("td", { class: "nowrap" }, fmtTs(+n.received_ts)), h("td", null, n.type || ""), h("td", { class: "wrap" }, n.title || ""),
-      h("td", null, n.message_present_in_arroyo === null || n.message_present_in_arroyo === undefined ? "" : (+n.message_present_in_arroyo ? "yes" : h("span", { class: "chip tape" }, "no longer stored"))), h("td", null, provBtn(n._source)))))))));
+    bodyOf(d.notifications, n => h("tr", null, h("td", { class: "nowrap" }, fmtTs(+n.received_ts)), h("td", null, n.type || ""), h("td", { class: "wrap" }, n.title || ""),
+      h("td", null, n.message_present_in_arroyo === null || n.message_present_in_arroyo === undefined ? "" : (+n.message_present_in_arroyo ? "yes" : h("span", { class: "chip tape" }, "no longer stored"))), h("td", null, provBtn(n._source))))))));
   if (d.stories && d.stories.length) parts.push(sec("stories", "Their stories on this device", d.stories.length, h("div", { class: "tablewrap" }, h("table", { class: "t" },
     h("thead", null, h("tr", null, h("th", null, "Story"), h("th", null, "Kind"), h("th", { class: "num" }, "Snaps cached"), h("th", null, "First post"), h("th", null, "Latest post"), h("th", null, "Source"))),
-    h("tbody", null, d.stories.map(st => h("tr", null, h("td", null, st.display_name || "(unnamed)"), h("td", null, String(st.kind_name || "").toLowerCase()), h("td", { class: "num" }, st.cached_story_snaps || ""),
-      h("td", { class: "nowrap" }, isoShow(st.first_post_time_from_seq)), h("td", { class: "nowrap" }, isoShow(st.latest_post_time_from_seq)), h("td", null, provBtn(st._source)))))))));
+    bodyOf(d.stories, st => h("tr", null, h("td", null, st.display_name || "(unnamed)"), h("td", null, String(st.kind_name || "").toLowerCase()), h("td", { class: "num" }, st.cached_story_snaps || ""),
+      h("td", { class: "nowrap" }, isoShow(st.first_post_time_from_seq)), h("td", { class: "nowrap" }, isoShow(st.latest_post_time_from_seq)), h("td", null, provBtn(st._source))))))));
   if (d.entered && d.entered.length) parts.push(sec("entered", "How this person entered the case", d.entered.length,
     h("p", { class: "faint", style: "margin-top:0" }, "Every independent place in the evidence that names this user. More than one source means the identity does not rest on a single table."),
     h("div", { class: "tl compact" }, d.entered.map(e => h("div", { class: "it" }, h("div", { class: "ts" }, (e.source || "").split(":")[0].split("/").pop() || ""), h("div", null, h("div", { class: "ti" }, e.where)), h("div", null, provBtn(e.source)))))));
@@ -347,7 +344,7 @@ async function vPerson(args) {
       for (const f of keep) rows.push(h("tr", null, h("td", { style: "width:27%" }, h("div", { style: "font-weight:600" }, f.label), f.label !== f.field ? h("div", { class: "mono faint", style: "font-size:11.5px" }, f.field) : null),
         h("td", { class: "wrap" }, factValue(f)), h("td", null, basis(f.basis)), h("td", null, provBtn(f.source))));
     }
-    ftb.replaceChildren(...rows);
+    fillRows(ftb, rows);
   };
   drawFacts();
   parts.push(sec("fields", "Every stored field", d.facts.length,

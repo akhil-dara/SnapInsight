@@ -53,7 +53,15 @@ class DemoCase(unittest.TestCase):
                 return c["conv_id"]
         self.fail(f"no chat between {a['display_name']} and {b['display_name']}")
 
-    # ---- Task 1: people, chats, deleted messages ------------------------------------------------
+    def test_demo_case_decoding_agrees_with_the_columns_beside_it(self):
+        messages = next(g for g in self.api.evidence({})["decoding"] if g["id"] == "messages")
+        checks = {c["id"]: c for c in messages["checks"]}
+        self.assertLessEqual({"sender", "type", "created", "read", "opened", "seen", "saved", "released", "media", "reply", "bundle"}, set(checks))
+        self.assertEqual({k: c["rows"] for k, c in checks.items() if c["differ"]}, {})
+        self.assertEqual(checks["saved"]["agree"], messages["records"])
+        self.assertIn("saved_by_size() > 0", checks["saved"]["meaning"])
+
+    # ---- people, chats, deleted messages ------------------------------------------------
     def test_demo_case_people_and_chats(self):
         names = {r[0] for r in self.db.execute("select display_name from users")}
         self.assertTrue({p["display_name"] for p in self.demo.CAST} <= names)
@@ -89,7 +97,7 @@ class DemoCase(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout[-800:] + r.stderr[-800:])
 
 
-    # ---- Task 2: media, broadcast, split recording, server stand-in ---------------------------------
+    # ---- media, broadcast, split recording, server stand-in ---------------------------------
     def test_demo_case_broadcast_snap_in_six_chats(self):
         self.assertEqual(self.api.media_usage({"media_id": self.demo.BROADCAST_MEDIA_ID})["conversations"], 6)
 
@@ -118,7 +126,7 @@ class DemoCase(unittest.TestCase):
             self.assertIn(remote.sniff(pt), ("jpeg", "mp4"))
 
 
-    # ---- Task 3: people details, replaced account, calls, places, AI ------------------------------
+    # ---- people details, replaced account, calls, places, AI ------------------------------
     def test_demo_case_replaced_account(self):
         old, new = self.demo.OLD_FARHAN["id"], self._person("Farhan Qureshi")["id"]
         links = self.api.account_links().get(old, [])

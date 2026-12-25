@@ -7,9 +7,15 @@ const MONTHS_L = ["January", "February", "March", "April", "May", "June", "July"
 const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const pad2 = n => String(n).padStart(2, "0");
 const dayKey = (y, m, d) => `${y}-${pad2(m)}-${pad2(d)}`;                    // m is 1-12
-function dayStartMs(key) { const [y, m, d] = key.split("-").map(Number); return Date.UTC(y, m - 1, d) - tzOffsetMin() * 60000; }
-function dayEndMs(key) { return dayStartMs(key) + 86400000 - 1; }
-function msToDayKey(ms) { const t = new Date(ms + tzOffsetMin() * 60000); return dayKey(t.getUTCFullYear(), t.getUTCMonth() + 1, t.getUTCDate()); }
+const utcKey = ms => { const t = new Date(ms); return dayKey(t.getUTCFullYear(), t.getUTCMonth() + 1, t.getUTCDate()); };
+const addDays = (key, n) => { const [y, m, d] = key.split("-").map(Number); return utcKey(Date.UTC(y, m - 1, d + n)); };
+function msToDayKey(ms) { return utcKey(ms + tzOffsetMin(ms) * 60000); }
+function dayStartMs(key) {               // the first moment of that day; a day with a clock change has 23 or 25 hours
+  const [y, m, d] = key.split("-").map(Number), utc = Date.UTC(y, m - 1, d);
+  const starts = [utc - tzOffsetMin(utc - 864e5) * 60000, utc - tzOffsetMin(utc + 864e5) * 60000].sort((a, b) => a - b);
+  return starts.find(t => msToDayKey(t) === key && msToDayKey(t - 1) < key) ?? starts[0];
+}
+function dayEndMs(key) { return dayStartMs(addDays(key, 1)) - 1; }
 function fmtDayKey(key, long) { const [y, m, d] = key.split("-").map(Number); return long ? `${d} ${MONTHS_L[m - 1]} ${y}` : `${d} ${MONTHS_L[m - 1].slice(0, 3)} ${y}`; }
 function monthCells(y, m) {                                                  // weeks start on Monday
   const first = new Date(Date.UTC(y, m - 1, 1)), lead = (first.getUTCDay() + 6) % 7, n = new Date(Date.UTC(y, m, 0)).getUTCDate();
@@ -20,8 +26,9 @@ function monthCells(y, m) {                                                  // 
 }
 let CAL_CACHE = {};
 async function calendarData(extra = {}) {
-  const key = JSON.stringify([tzOffsetMin(), extra]);
-  if (!CAL_CACHE[key]) CAL_CACHE[key] = api("/api/calendar", { tzmin: tzOffsetMin(), ...extra });
+  const key = JSON.stringify([tzRules(), extra]);
+  // Kept for every page that needs it, so leaving the page that asked first does not cancel it; a failure is not kept.
+  CAL_CACHE[key] ??= api("/api/calendar", { tz: tzRules(), ...extra }, null).catch(e => { delete CAL_CACHE[key]; throw e; });
   return CAL_CACHE[key];
 }
 const dayTotal = v => v ? (v.messages || 0) + (v.calls || 0) : 0;
@@ -56,7 +63,7 @@ function dateRange({ value, onchange, label = "Dates" }) {
     const [y, m] = view, ny = m === 12 ? y + 1 : y, nm = m === 12 ? 1 : m + 1;
     const last = data && data.last, first = data && data.first;
     const preset = (lab, from, to) => h("button", { type: "button", class: "btn sm", onclick: () => { cur = { from, to }; pick = null; close(); fire(); } }, lab);
-    const back = n => { if (!last) return ""; const t = dayStartMs(last) + tzOffsetMin() * 60000 - (n - 1) * 86400000; const dt = new Date(t); return dayKey(dt.getUTCFullYear(), dt.getUTCMonth() + 1, dt.getUTCDate()); };
+    const back = n => last ? addDays(last, 1 - n) : "";
     pop.replaceChildren(
       h("div", { class: "dr-nav" }, h("button", { type: "button", class: "iconbtn", "aria-label": "Earlier months", onclick: () => { view = m === 1 ? [y - 1, 12] : [y, m - 1]; draw(); } }, icon("left")),
         h("select", { class: "field", "aria-label": "Year", onchange: e => { view = [+e.target.value, m]; draw(); } },
@@ -110,6 +117,7 @@ function clearFilters(active, onclear) { return active ? h("button", { type: "bu
 function autoMore({ total, count, load, noun = "rows" }) {
   let busy = false, done = false, all = false;
   const status = h("span", null), allBtn = h("button", { type: "button", class: "btn sm" }, "Load all");
+  const breathe = () => new Promise(r => setTimeout(r));         // between two portions the window draws and answers
   const el = h("div", { class: "automore", role: "status" }, status, allBtn, h("span", { class: "sentinel", "aria-hidden": "true" }));
   const open = total === null || total === undefined;           // total not known in advance (a merged timeline)
   if (open) total = Infinity;
@@ -120,46 +128,135 @@ function autoMore({ total, count, load, noun = "rows" }) {
     if (busy || done) return 0;
     busy = true; el.classList.add("busy");
     let added = 0;
-    try { added = await load(); } catch (e) { toast("Could not load more: " + e.message); }
+    try { added = await load(); } catch (e) { if (e.name !== "AbortError") toast("Could not load more: " + e.message); }
     busy = false; el.classList.remove("busy");
     if (!added) total = count();
     paint();
     return added;
   };
-  allBtn.addEventListener("click", async () => { all = true; allBtn.disabled = true; allBtn.textContent = "Loading…"; while (!done && all) { if (!(await more())) break; } allBtn.disabled = false; allBtn.textContent = "Load all"; });
-  el.loadAll = async (cap = 100000) => { while (!done && count() < cap) { if (!(await more())) break; } return count(); };
+  allBtn.addEventListener("click", async () => { all = true; allBtn.disabled = true; allBtn.textContent = "Loading…"; while (!done && all && el.isConnected) { if (!(await more())) break; await breathe(); } allBtn.disabled = false; allBtn.textContent = "Load all"; });
+  el.loadAll = async (cap = 100000) => { while (!done && count() < cap) { if (!(await more())) break; await breathe(); } return count(); };
   el.isDone = () => done;
-  const io = new IntersectionObserver(es => { if (es.some(e => e.isIntersecting)) more().then(n => { if (n && !done) requestAnimationFrame(() => { const r = el.getBoundingClientRect(); if (r.top < innerHeight + 300 && el.isConnected) more(); }); }); }, { rootMargin: "600px" });
+  el.paint = paint;
+  const io = new IntersectionObserver(es => { if (es.some(e => e.isIntersecting)) more().then(n => { if (n && !done) requestAnimationFrame(() => { const r = el.getBoundingClientRect(); if (r.top < innerHeight + 300 && el.isConnected) more(); }); }); }, { rootMargin: "600px", scrollMargin: "600px" });
   requestAnimationFrame(() => io.observe(el));
   paint();
   return el;
 }
+// How many entries to ask for: a screenful or two first, so the page opens at once, then larger portions as the reader scrolls.
+const portion = offset => offset ? 200 : 60;
 
-// ------------------------------------------------------------------ server download monitor (visible on every page)
-const JOB = { timer: 0, el: null, was: false };
-async function jobPoll() {
-  let d; try { d = await api("/api/remote"); } catch (_) { return; }
-  const j = d.job || {};
-  if (j.running) {
-    JOB.was = true;
-    if (!JOB.el) { JOB.el = h("div", { class: "jobpill", role: "status" }); document.body.append(JOB.el); }
-    const pct = j.total ? Math.round(100 * (j.done || 0) / j.total) : 0;
-    JOB.el.replaceChildren(icon("cloud"), h("div", { class: "jt" }, h("strong", null, "Downloading from Snapchat's servers"),
-      h("span", null, `${fmtN(j.done || 0)} of ${j.total == null ? "…" : fmtN(j.total)} · ${fmtN(j.recovered || 0)} recovered · ${fmtN(j.not_on_server || 0)} no longer there` + (j.failed ? ` · ${fmtN(j.failed)} failed` : "")),
-      h("div", { class: "progress" }, h("i", { style: `width:${pct}%` }))),
-      h("button", { class: "btn sm", onclick: async () => { await post("/api/remote_stop", {}); toast("Stopping after the current item"); } }, "Stop"));
-    if (!JOB.timer) JOB.timer = setInterval(jobPoll, 1500);
-  } else {
-    if (JOB.timer) { clearInterval(JOB.timer); JOB.timer = 0; }
-    if (JOB.el) { JOB.el.remove(); JOB.el = null; }
-    if (JOB.was) {
-      JOB.was = false;
-      toast(j.error ? "The download stopped: " + j.error : `Download finished: ${fmtN(j.recovered || 0)} recovered, ${fmtN(j.not_on_server || 0)} no longer on the servers` + (j.failed ? `, ${fmtN(j.failed)} failed` : ""));
-      if (!document.querySelector(".sheet, dialog[open]")) route();          // show the recovered media where the user is
-    }
+// ------------------------------------------------------------------ long tables
+// A table of a thousand entries opens like one of forty.  The rows far below the reader are made as they scroll, or all at
+// once when the whole page is wanted: Ctrl+F, Ctrl+A, a file.
+const ROWS = 40;
+function fillRows(list, items, make = x => x) {          // make(entry) gives its row, or its rows
+  const held = [...items], total = held.length; list._more?.remove(); list._more = null;
+  const take = n => { const part = held.splice(0, n); list.append(...part.flatMap(make)); return part.length; };
+  list.replaceChildren(); take(total > ROWS * 1.5 ? ROWS : total);
+  if (!held.length) return;
+  const more = list._more = autoMore({ total, noun: list.dataset.noun || "rows", count: () => total - held.length, load: async () => take(3 * ROWS) });
+  more.loadNow = () => { take(held.length); more.paint(); };
+  const place = () => (list.closest("table") || list).after(more);
+  list.parentNode ? place() : queueMicrotask(place);     // a table that is still being put together
+}
+// The body of a table that is being put together; it fills itself as soon as the table around it is complete.
+function bodyOf(items, make, noun) { const list = h("tbody", { "data-noun": noun || null }); queueMicrotask(() => fillRows(list, items, make)); return list; }
+// Keeps the far rows of every other long table, list and gallery out of a page that has just been built.  Lists that fetch their entries in portions see to it themselves.
+function holdBack(root) {
+  for (const list of root.querySelectorAll("tbody, .tl, .grid")) {
+    if (list.children.length <= ROWS * 1.5 || list._more) continue;
+    const frame = list.closest(".tablewrap") || list.closest("table") || list, next = frame.nextElementSibling;
+    if (next && (next.matches(".automore") || next.querySelector(":scope > .automore"))) continue;
+    fillRows(list, list.children);
   }
 }
-function watchJob() { jobPoll(); if (!JOB.timer) JOB.timer = setInterval(jobPoll, 1500); JOB.was = true; }
+// Draws everything the page has, for Ctrl+A.  True when nothing is left out.
+async function wholePage(cap = 50000) {
+  const parts = [...$("#main").querySelectorAll(".automore")].filter(a => a.loadAll);
+  for (const a of parts) if (!a.isDone()) a.loadNow ? a.loadNow() : await a.loadAll(cap);
+  return parts.every(a => a.isDone());
+}
+// Ctrl+F.  A page that shows only a part of its entries is searched with its own field, which covers all of them; any other
+// page is drawn whole and searched by the window (false).
+function findHere() {
+  const main = $("#main"), parts = [...main.querySelectorAll(".automore")].filter(a => a.isDone && !a.isDone());
+  const field = main.querySelector(".thread input[type=search]") || (parts.length ? main.querySelector(".facets input[type=search]") : null);
+  if (!field) { parts.forEach(a => a.loadNow && a.loadNow()); return false; }
+  field.focus(); field.select();
+  return true;
+}
+
+// ------------------------------------------------------------------ server download monitor (visible on every page)
+// One card, on every page, from the first request until the examiner closes it.  It says what the run is doing, why it
+// is waiting, how it ended and what is still without an answer: a run never just disappears.
+const JOB = { timer: 0, el: null, now: null, misses: 0, live: false, closed: sessionStorage.getItem("si.jobclosed") || "", hooks: new Set() };
+const JOB_END = { finished: "Download finished", stopped: "Download stopped", "no connection": "Download stopped: no connection",
+  refused: "Download stopped: the servers refused", error: "Download stopped by an error", "cut off": "Download cut off" };
+function jobCounts(j) {
+  return [`${fmtN(j.recovered || 0)} recovered`, `${fmtN(j.not_on_server || 0)} no longer on the servers`, j.undecryptable ? `${fmtN(j.undecryptable)} not readable` : null,
+    !j.running && j.left ? `${fmtN(j.left)} left` : j.failed ? `${fmtN(j.failed)} without an answer yet` : null].filter(Boolean).join(" · ");
+}
+function jobSay(j) {                       // [title, sentence]
+  if (!j.running) return [JOB_END[j.outcome] || JOB_END.error, j.outcome === "finished" && !j.left && j.total ? "" : j.message || ""];
+  if (j.state === "waiting") {
+    const s = j.next_try ? Math.max(0, Math.round(j.next_try - j.now)) : 0;
+    return ["Waiting for Snapchat's servers", `${(j.why || "No answer").replace(/^./, c => c.toUpperCase()).replace(/[.]?$/, ".")} ` + (s ? `Trying again in ${s} s.` : "Trying again now.")];
+  }
+  if (j.state === "again") return ["Downloading from Snapchat's servers", "Asking once more for the items that got no answer."];
+  return ["Downloading from Snapchat's servers", ""];
+}
+function jobCard() {
+  // Built once and then updated in place: rebuilding it every second would take the focus, and sometimes the click, from its buttons.
+  const title = h("strong", { role: "status" }), why = h("span", { class: "jw" }), counts = h("span"), bar = h("i");
+  const progress = h("div", { class: "progress", role: "progressbar", "aria-label": "Items asked for", "aria-valuemin": 0 }, bar);
+  const stop = h("button", { class: "btn sm", type: "button", onclick: async () => { stop.disabled = true; stop.textContent = "Stopping…"; try { await post("/api/remote_stop", {}); } catch (e) { toast("Not stopped: " + e.message); } } }, "Stop");
+  const go = h("button", { class: "btn sm primary", type: "button", onclick: async () => {
+    const j = JOB.now; go.disabled = true;
+    try { await post("/api/remote_fetch", { scope: j.scope, conv: j.conv, message_id: j.message_id, label: j.label, limit: j.limit ? j.left : "", acknowledged: true }); watchJob(); }
+    catch (e) { toast("Not started: " + e.message); }
+    go.disabled = false; } }, "Continue");
+  const close = h("button", { class: "iconbtn", type: "button", title: "Close this message", "aria-label": "Close this message",
+    onclick: () => { JOB.closed = JOB.now.id; sessionStorage.setItem("si.jobclosed", JOB.closed); JOB.el.remove(); JOB.el = null; } }, icon("x"));
+  const el = h("section", { class: "jobpill", "aria-label": "Download from Snapchat's servers" }, icon("cloud"),
+    h("div", { class: "jt" }, title, why, counts, progress), h("div", { class: "ja" }, stop, go, close));
+  el.set = j => {
+    const [t, sentence] = jobSay(j);
+    if (title.textContent !== t) title.textContent = t;
+    why.textContent = sentence; why.hidden = !sentence;
+    counts.textContent = (j.running ? `${fmtN(j.done || 0)} of ${j.total == null ? "…" : fmtN(j.total)} · ` : "") + jobCounts(j);
+    counts.hidden = !j.running && !j.total;
+    el.dataset.state = j.running ? j.state : "ended"; el.dataset.outcome = j.outcome || "";
+    progress.hidden = !j.running; progress.setAttribute("aria-valuemax", j.total || 0); progress.setAttribute("aria-valuenow", j.done || 0);
+    bar.style.width = (j.total ? 100 * (j.done || 0) / j.total : 0).toFixed(1) + "%";
+    stop.hidden = !j.running; if (!j.running) { stop.disabled = false; stop.textContent = "Stop"; }
+    go.hidden = j.running || !j.left; close.hidden = j.running;
+  };
+  return el;
+}
+async function jobPoll() {
+  clearTimeout(JOB.timer); JOB.timer = 0;
+  let j;
+  try { j = await api("/api/remote_job", {}, null); JOB.misses = 0; }
+  catch (_) {
+    if (!JOB.live) return;
+    if (++JOB.misses >= 3 && JOB.el) { JOB.el.querySelector(".jw").hidden = false; JOB.el.querySelector(".jw").textContent = "SnapInsight is not answering, so this may be out of date. Still trying."; }
+    JOB.timer = setTimeout(jobPoll, 2000); return;
+  }
+  JOB.now = j;
+  if (!j.id || (!j.running && j.id === JOB.closed)) { JOB.live = false; return; }
+  if (!JOB.el) { JOB.el = jobCard(); document.body.append(JOB.el); }
+  JOB.el.set(j);
+  JOB.hooks.forEach(f => f(j));
+  if (j.running) { JOB.live = true; JOB.timer = setTimeout(jobPoll, 1000); }
+  else if (JOB.live) { JOB.live = false; jobEnded(); }
+}
+function jobEnded() {                       // show the new files where the examiner is, without moving the page
+  LEFT.clear();
+  const view = $("#main").dataset.view;
+  if (["chats", "groups", "person", "list"].includes(view) && !document.querySelector(".sheet, dialog[open]")) route();
+}
+function watchJob() { JOB.live = true; jobPoll(); }
 { const inner = startFetch; startFetch = async (opts, what) => { const ok = await inner(opts, what); if (ok) watchJob(); return ok; }; }   // eslint-disable-line no-global-assign
 
 // ------------------------------------------------------------------ quiet / full source marks
@@ -184,58 +281,61 @@ function initSourceMode() {
 
 // ------------------------------------------------------------------ save any page as one HTML file
 async function blobToDataUrl(blob) { return new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(blob); }); }
-async function exportPageHtml() {
+// The page as a document of its own: everything on it, without the controls, headed by what it shows and what it was made
+// from.  For a file the pictures are embedded; for a PDF the window prints it from memory and `embed` is false.
+async function pageDocument(embed, say = () => {}) {
   const main = $("#main");
   const src = main.querySelector(".chats") ? (main.querySelector(".thread") || main) : main.querySelector(".split > .main") || main.querySelector(".page") || main;
   const titleEl = src.querySelector("h1") || src.querySelector(".th .t") || src.querySelector("h2");
   const title = (titleEl ? plainText(titleEl) : document.title).replace(/\s+/g, " ").trim() || "SnapInsight page";
-  const note = h("div", { class: "toast", role: "status" }, "Preparing the HTML file…"); document.body.append(note);
-  const say = t => { note.textContent = t; };
-  try {
-    // 1. everything, not just what has scrolled into view
-    const loaders = [...src.querySelectorAll(".automore")].filter(a => a.loadAll && !a.isDone());
-    let capped = false;
-    for (const a of loaders) { say("Loading every row for the file…"); await a.loadAll(50000); if (!a.isDone()) capped = true; }
-    // 2. a copy without controls
-    const filters = [...src.querySelectorAll(".facets, .tools, .pills")].flatMap(box => [...box.querySelectorAll('.dd, input[type="search"], .tchip[aria-pressed="true"], .seg button[aria-pressed="true"], [role="tab"][aria-selected="true"], input[type="checkbox"]:checked')])
-      .map(c => c.matches("input[type=search]") ? (c.value ? `text “${c.value}”` : "") : c.matches("input[type=checkbox]") ? plainText(c.closest("label") || c) : (c.querySelector(".dl") || c).textContent.replace(/\s+/g, " ").trim())
-      .filter(t => t && !/^(All\b|Any\b|Anyone\b|Everyone\b|Everything\b|Audio and video$)/.test(t));
-    const srcs = [...src.querySelectorAll(".provbtn")].map(b => b.dataset.src || "");
-    const live = [...src.querySelectorAll("img, canvas")];
-    const copy = src.cloneNode(true);
-    const refs = [], refIndex = new Map();
-    [...copy.querySelectorAll(".provbtn")].forEach((b, i) => {
-      const s = srcs[i]; if (!s) { b.remove(); return; }
-      if (!refIndex.has(s)) { refs.push(s); refIndex.set(s, refs.length); }
-      const sup = document.createElement("sup"); sup.className = "ref"; sup.textContent = "[" + refIndex.get(s) + "]"; sup.title = s; b.replaceWith(sup);
-    });
-    copy.querySelectorAll("button, input, select, .dd, .automore, .pager, .facets, .tools, .pills, .seg, .busybar, .skel, .subnav, .stepper, .iconbtn, .actions, .ddpop, script, .vplay").forEach(x => x.remove());
-    copy.querySelectorAll("a").forEach(a => { a.removeAttribute("href"); a.removeAttribute("onclick"); });
-    copy.querySelectorAll("[role=button],[tabindex]").forEach(x => { x.removeAttribute("role"); x.removeAttribute("tabindex"); });
-    copy.querySelectorAll("details").forEach(d => d.setAttribute("open", ""));
-    copy.querySelectorAll(".clamp").forEach(c => c.classList.remove("clamp"));
-    copy.querySelectorAll(".more").forEach(c => c.remove());
-    // 3. pictures travel inside the file
-    const imgs = [...copy.querySelectorAll("img, canvas")];
-    let bytes = 0, left = 0;
-    for (let i = 0; i < imgs.length; i++) {
-      const el = imgs[i], orig = live[i];
-      if (i % 20 === 0) say(`Embedding pictures… ${i} of ${imgs.length}`);
-      try {
-        if (el.tagName === "CANVAS") { const im = document.createElement("img"); im.src = orig.toDataURL("image/png"); im.style.maxWidth = "100%"; el.replaceWith(im); continue; }
-        const u = orig.currentSrc || orig.src; if (!u || u.startsWith("data:")) continue;
-        if (bytes > 80e6) { left++; el.replaceWith(document.createTextNode("[picture not embedded: file size limit]")); continue; }
-        const r = await fetch(u); if (!r.ok) throw new Error("x");
-        const blob = await r.blob(); bytes += blob.size; el.src = await blobToDataUrl(blob); el.removeAttribute("loading"); el.removeAttribute("srcset");
-      } catch (_) { el.replaceWith(document.createTextNode("[picture not available]")); }
-    }
-    copy.querySelectorAll("video").forEach(v => v.replaceWith(document.createTextNode("[video: see the case for the file]")));
-    // 4. the document
-    const css = await (await fetch("/app.css")).text();
-    const o = typeof OV !== "undefined" && OV ? OV : await api("/api/overview");
-    const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
-    const tzLabel = TZ === "utc" ? "UTC" : TZ === "device" ? "the time zone recorded by the device" + (DEVICE_TZ ? ` (${DEVICE_TZ})` : "") : "this computer's time zone";
-    const head = `<header class="xhead"><div class="xbrand">SnapInsight ${esc(o.app_version || "")} · page export</div><h1>${esc(title)}</h1>
+  // 1. everything, not just what has scrolled into view
+  const loaders = [...src.querySelectorAll(".automore")].filter(a => a.loadAll && !a.isDone());
+  let capped = false;
+  for (const a of loaders) { say("Loading every row for the file…"); if (a.everything) continue; await a.loadAll(50000); if (!a.isDone()) capped = true; }
+  // 2. a copy without controls
+  const filters = [...src.querySelectorAll(".facets, .tools, .pills")].flatMap(box => [...box.querySelectorAll('.dd, input[type="search"], .tchip[aria-pressed="true"], .seg button[aria-pressed="true"], [role="tab"][aria-selected="true"], input[type="checkbox"]:checked')])
+    .map(c => c.matches("input[type=search]") ? (c.value ? `text “${c.value}”` : "") : c.matches("input[type=checkbox]") ? plainText(c.closest("label") || c) : (c.querySelector(".dl") || c).textContent.replace(/\s+/g, " ").trim())
+    .filter(t => t && !/^(All\b|Any\b|Anyone\b|Everyone\b|Everything\b|Audio and video$)/.test(t));
+  const drawings = [...src.querySelectorAll("canvas")];
+  const copy = src.cloneNode(true);
+  for (const a of loaders) if (a.everything) {                 // a conversation is written for the file, not drawn on the screen first
+    const { rows, all } = await a.everything(50000); if (!all) capped = true;
+    copy.querySelector(".msgs").replaceChildren(rows);
+  }
+  const refs = [], refIndex = new Map();
+  [...copy.querySelectorAll(".provbtn")].forEach(b => {
+    const s = b.dataset.src; if (!s) { b.remove(); return; }
+    if (!refIndex.has(s)) { refs.push(s); refIndex.set(s, refs.length); }
+    const sup = document.createElement("sup"); sup.className = "ref"; sup.textContent = "[" + refIndex.get(s) + "]"; sup.title = s; b.replaceWith(sup);
+  });
+  [...copy.querySelectorAll("canvas")].forEach((c, i) => { const im = document.createElement("img"); im.src = drawings[i].toDataURL("image/png"); im.style.maxWidth = "100%"; c.replaceWith(im); });
+  copy.querySelectorAll("button, input, select, .dd, .automore, .pager, .facets, .tools, .pills, .seg, .busybar, .skel, .subnav, .stepper, .iconbtn, .actions, .ddpop, script, .vplay").forEach(x => x.remove());
+  copy.querySelectorAll("a").forEach(a => { a.removeAttribute("href"); a.removeAttribute("onclick"); });
+  copy.querySelectorAll("[role=button],[tabindex]").forEach(x => { x.removeAttribute("role"); x.removeAttribute("tabindex"); });
+  copy.querySelectorAll("details").forEach(d => d.setAttribute("open", ""));
+  copy.querySelectorAll(".clamp").forEach(c => c.classList.remove("clamp"));
+  copy.querySelectorAll(".more").forEach(c => c.remove());
+  // 3. pictures travel inside the file
+  copy.querySelectorAll("img").forEach(im => { im.loading = "eager"; });
+  const imgs = embed ? [...copy.querySelectorAll("img")] : [];
+  let bytes = 0, left = 0;
+  for (let i = 0; i < imgs.length; i++) {
+    const el = imgs[i];
+    if (i % 20 === 0) say(`Embedding pictures… ${i} of ${imgs.length}`);
+    try {
+      const u = el.src; if (!u || u.startsWith("data:")) continue;
+      if (bytes > 80e6) { left++; el.replaceWith(document.createTextNode("[picture not embedded: file size limit]")); continue; }
+      const r = await fetch(u); if (!r.ok) throw new Error("x");
+      const blob = await r.blob(); bytes += blob.size; el.src = await blobToDataUrl(blob); el.removeAttribute("srcset");
+    } catch (_) { el.replaceWith(document.createTextNode("[picture not available]")); }
+  }
+  copy.querySelectorAll("video").forEach(v => v.replaceWith(document.createTextNode("[video: see the case for the file]")));
+  // 4. the document
+  const css = await (await fetch("/app.css")).text();
+  const o = typeof OV !== "undefined" && OV ? OV : await api("/api/overview");
+  const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  const tzLabel = TZ === "utc" ? "UTC" : TZ === "device" ? "the time zone recorded by the device" + (DEVICE_TZ ? ` (${DEVICE_TZ})` : "") : "this computer's time zone";
+  const head = `<header class="xhead"><div class="xbrand">SnapInsight ${esc(o.app_version || "")} · page export</div><h1>${esc(title)}</h1>
 <dl class="kv"><dt>Exported</dt><dd>${esc(new Date().toISOString().replace("T", " ").slice(0, 19))} UTC</dd>
 <dt>Times shown in</dt><dd>${esc(tzLabel)}</dd>
 <dt>Account owner</dt><dd>${esc((o.owner || {}).name || "")}${(o.owner || {}).username ? " (@" + esc(o.owner.username) + ")" : ""}</dd>
@@ -244,16 +344,23 @@ async function exportPageHtml() {
 ${filters.length ? `<dt>Filters in effect</dt><dd>${esc([...new Set(filters)].join(" · "))}</dd>` : ""}
 <dt>View</dt><dd class="mono">${esc(location.hash || "#/overview")}</dd></dl>
 ${capped ? '<p class="note">This list was longer than the export limit of 50,000 rows; the file holds the first 50,000.</p>' : ""}${left ? `<p class="note">${left} pictures were left out to keep the file under about 80 MB.</p>` : ""}</header>`;
-    const foot = refs.length ? `<section class="xrefs"><h2>Sources</h2><p class="faint">Each number in the page points to the evidence record the value was read from.</p><ol>${refs.map(r => `<li class="mono">${esc(r)}</li>`).join("")}</ol></section>` : "";
-    const extra = `html,body{height:auto;overflow:visible;background:#fff}body{padding:28px 34px;max-width:1500px;margin:0 auto}
+  const foot = refs.length ? `<section class="xrefs"><h2>Sources</h2><p class="faint">Each number in the page points to the evidence record the value was read from.</p><ol>${refs.map(r => `<li class="mono">${esc(r)}</li>`).join("")}</ol></section>` : "";
+  const extra = `html,body{height:auto;overflow:visible;background:#fff}body{padding:28px 34px;max-width:1500px;margin:0 auto}
 .page,.thread,.msgs,.tablewrap,.main{height:auto!important;max-height:none!important;overflow:visible!important;padding:0}
 .xhead{border-bottom:2px solid var(--ink);margin-bottom:22px;padding-bottom:14px}.xbrand{font:600 12px var(--mono);color:var(--ink-3);letter-spacing:.04em;text-transform:uppercase}
 .xhead h1{margin:6px 0 12px;font-size:26px}.xrefs{margin-top:32px;border-top:1px solid var(--rule);padding-top:8px}.xrefs li{font-size:11.5px;overflow-wrap:anywhere;margin:2px 0}
 sup.ref{font:600 10px var(--mono);color:var(--accent);margin-left:2px}.page-head h1{display:none}.basis{opacity:1!important}
 table.t th{position:static}.chats{display:block}.thread{border:0}.msgs{background:none}
-@media print{body{padding:0}.tile,.bubble,tr,.panel{break-inside:avoid}}`;
-    const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)} — SnapInsight</title><style>${css}\n${extra}</style></head><body class="show-sources export">${head}${copy.outerHTML}${foot}</body></html>`;
-    const name = "snapinsight_" + (location.hash.replace(/^#\/?/, "").replace(/[^A-Za-z0-9_-]+/g, "_").slice(0, 60) || "overview") + "_" + new Date().toISOString().slice(0, 10) + ".html";
+@media print{body{padding:0}.tile,.bubble,tr,.panel{break-inside:avoid}.day,h2,h3,thead{break-after:avoid}
+*{box-shadow:none!important;text-shadow:none!important;filter:none!important;backdrop-filter:none!important}}`;       // blurred edges take most of the time a PDF needs
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)} — SnapInsight</title><style>${css}\n${extra}</style></head><body class="show-sources export">${head}${copy.outerHTML}${foot}</body></html>`;
+  const name = "snapinsight_" + (location.hash.replace(/^#\/?/, "").replace(/[^A-Za-z0-9_-]+/g, "_").slice(0, 60) || "overview") + "_" + new Date().toISOString().slice(0, 10) + ".html";
+  return { html, name };
+}
+async function exportPageHtml() {
+  const note = h("div", { class: "toast", role: "status" }, "Preparing the HTML file…"); document.body.append(note);
+  try {
+    const { html, name } = await pageDocument(true, t => { note.textContent = t; });
     const a = h("a", { href: URL.createObjectURL(new Blob([html], { type: "text/html" })), download: name }); document.body.append(a); a.click(); a.remove();
     note.remove(); toast(`Saved as ${name}`);
   } catch (e) { note.remove(); toast("The page could not be saved: " + e.message); }
@@ -426,10 +533,9 @@ async function exportDialog(preset = {}) {
   const go = h("button", { class: "btn primary", onclick: async () => {
     localStorage.setItem("si.examiner", examiner.value);
     go.disabled = true;
-    const tz = tzOffsetMin();
     try {
       await post("/api/export_package", { convs: [...pick], from: range.from ? dayStartMs(range.from) : "", to: range.to ? dayEndMs(range.to) : "",
-        media: media.checked, recovered: rec.checked, zip: zip.checked, tzmin: tz, tzlabel: TZ === "utc" ? "UTC" : (tzName() || "this computer's time zone"), examiner: examiner.value });
+        media: media.checked, recovered: rec.checked, zip: zip.checked, tz: tzRules(), tzlabel: TZ === "utc" ? "UTC" : (tzName() || "this computer's time zone"), examiner: examiner.value });
     } catch (e) { status.replaceChildren(h("div", { class: "err" }, e.message)); go.disabled = false; return; }
     const poll = async () => {
       const j = await api("/api/export_status");

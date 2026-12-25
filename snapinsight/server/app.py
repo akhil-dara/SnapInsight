@@ -18,10 +18,12 @@ import re
 import secrets
 import sqlite3
 import threading
+import time
+import unicodedata
 import urllib.parse
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .. import __version__, proto
 from .provenance import Resolver
@@ -31,6 +33,33 @@ STATIC = os.path.join(os.path.dirname(__file__), "static")
 MIME = {"jpeg": "image/jpeg", "png": "image/png", "webp": "image/webp", "gif": "image/gif",
         "mp4": "video/mp4", "heic": "image/heic", "mp3": "audio/mpeg", "ogg": "audio/ogg",
         "webm": "video/webm", "json": "application/json", "xml": "text/plain; charset=utf-8"}
+
+
+def _sort_name(name) -> tuple:
+    """Where a name belongs in a list: letters with accents beside the plain ones, people without a name at the end."""
+    text = unicodedata.normalize("NFKD", name or "")
+    return (not text, "".join(c for c in text if not unicodedata.combining(c)).casefold(), text)
+
+
+def zone_rules(text) -> List[Tuple[int, int]]:
+    """A time zone as [(from this moment in Unix ms, minutes east of UTC), …], oldest first.
+
+    The page writes it as "minutes@from,minutes@from,…" because a zone's offset changes during the year; a single number is
+    one fixed offset.  Anything else means UTC.
+    """
+    try:
+        rules = sorted((int(at or 0), int(minutes)) for minutes, _, at in (x.partition("@") for x in str(text or "0").split(",")))
+    except ValueError:
+        return [(0, 0)]
+    return rules if len(rules) <= 500 and all(abs(m) <= 1440 for _t, m in rules) else [(0, 0)]
+
+
+def local_ms(col: str, rules: List[Tuple[int, int]]) -> str:
+    """SQL for the wall-clock time of ``col`` (Unix ms) in that zone."""
+    if len(rules) == 1:
+        return f"({col} + {rules[0][1] * 60000})"
+    steps = " ".join(f"when {col} >= {t} then {m * 60000}" for t, m in reversed(rules[1:]))
+    return f"({col} + case {steps} else {rules[0][1] * 60000} end)"
 
 
 class Api:
@@ -49,8 +78,9 @@ class Api:
         self._heavy = threading.RLock()      # one computation of the cached summaries at a time
         self._slim_keeper = None
         self.remote = RemoteStore(self.case_dir)
-        self._job: Dict[str, Any] = {"running": False}
+        self._job: Dict[str, Any] = {"running": False}      # the download run (remote.py), as the pages show it
         self._job_stop = False
+        self._job_thread: Optional[threading.Thread] = None
         self.prov = Resolver(self)
         self.token = secrets.token_hex(16)
         self.ann_path = os.path.join(self.case_dir, "annotations.db")
@@ -675,7 +705,7 @@ class Api:
         out.sort(key=lambda m: (not m["same_length"], str(m["snap_id"])))
         return out
 
-    MEMORY_TYPE = {0: "Photo", 1: "Video", 2: "Video, no sound"}   # DATA: proven on exact capture-time pairs with sent snaps
+    MEMORY_TYPE = {0: "Photo", 1: "Video", 2: "Video, no sound"}   # DATA: from Memories and sent snaps with the same capture time
 
     def memories(self, p):
         """Every Memory with its place (offline name, INFER), its own time zone, the app and device that made it, and the
@@ -814,9 +844,9 @@ class Api:
 
     def _opens(self) -> Dict[str, Dict[str, Any]]:
         """Per conversation: snaps and chats the owner received and opened or not, and those the owner sent and the
-        other side opened or not, with the time it took.  A message's read time is set exactly when the reader is in
-        its own seen-by list (checked on every live snap of the reference dataset), so "opened" is a stored fact
-        and the read time is when it was first opened."""
+        other side opened or not, with the time it took.  A snap's read time is set exactly when somebody is in its
+        own seen-by list (every case makes that comparison, see crosscheck.py), so "opened" is a stored fact and the
+        read time is when it was first opened."""
         if getattr(self, "_op", None) is None:
             import statistics
             out: Dict[str, Dict[str, Any]] = {}
@@ -1109,8 +1139,14 @@ class Api:
         matched = self.db().execute("select count(*) from users" + (" where " + " and ".join(where) if where else ""), args).fetchone()[0]
         sql += " order by is_owner desc, (friend_status='Friend (mutual)') desc, coalesce(added_ts, added_me_ts, 0) desc limit ? offset ?"
         lim, off = min(int(p.get("limit") or 300), 20000), int(p.get("offset") or 0)
-        rows = self.q(sql, args + [lim, off])
         msgc = {r["sender_id"]: r["n"] for r in self.q("select sender_id, count(*) n from messages group by 1")}
+        order = {"name": lambda r: _sort_name(r["display_name"] or r["username"]),
+                 "messages": lambda r: -msgc.get(r["user_id"], 0),
+                 "birthday": lambda r: r["birthday_month"] * 100 + (r["birthday_day"] or 0) if r["birthday_month"] else 9999}.get(p.get("sort"))
+        if order:                                   # over everyone who matches, not over the portion on screen
+            rows = sorted(self.q(sql, args + [-1, 0]), key=order)[off:off + lim]
+        else:
+            rows = self.q(sql, args + [lim, off])
         for r in rows:
             r["messages_sent"] = msgc.get(r["user_id"], 0)
             r["signals"] = [{"label": x["label"], "mutual": x["mutual"], "kind": x["kind"]} for x in sig.get(r["user_id"], [])]
@@ -1450,35 +1486,61 @@ class Api:
             m["remote"] = r if full else {k: r[k] for k in ("status", "type", "path", "members", "server_last_modified", "fetched_utc")}
 
     def remote_status(self, p):
-        owner = self.owner
-        base = "from message_media mm join messages m on m.id=mm.message_id where mm.media_id is not null and mm.key_b64 is not null"
-        one = lambda cond, a=(): self.db().execute(f"select count(distinct mm.media_id) {base} {cond}", a).fetchone()[0]
-        done = {}
-        if self.remote.exists():
-            c = self.remote.db()
-            done = {r[0]: r[1] for r in c.execute("select media_id, status from remote_media")}
-            c.close()
-        pool = {"all": one(""), "missing": one("and mm.file_relpath is null"), "deleted": one("and m.recovery_status<>'live'"),
-                "with_stored_address": one("and mm.url is not null and mm.url<>''"),
-                "received": one("and m.sender_id<>?", (owner,)), "sent": one("and m.sender_id=?", (owner,))}
-        if p.get("conv"):
-            pool["conversation"] = one("and m.conv_id=?", (p["conv"],))
-        recent = []
-        if self.remote.exists():
-            c = self.remote.db()
-            recs = [dict(r) for r in c.execute("""select media_id, status, type, path, members, plain_size, server_last_modified, fetched_utc,
-                                                  address_source, http from remote_media where status='recovered'
-                                                  order by fetched_utc desc limit 240""")]
-            c.close()
-            for r in recs:
-                r["members"] = self._j(r["members"])
-                m = self.q("""select m.id, m.conv_id, m.sender_id, m.created_ts, m.recovery_status from message_media mm
-                              join messages m on m.id=mm.message_id where mm.media_id=? order by m.created_ts limit 1""", (r["media_id"],))
-                if m:
-                    r["message"] = m[0]
-                    r["sender"] = self.who(m[0]["sender_id"])
-                recent.append(r)
-        return {"summary": self.remote.summary(), "pool": pool, "attempted": len(done), "job": dict(self._job), "recovered": recent}
+        """What a download could ask for, what has been answered so far, and how the last run ended."""
+        owner, status = self.owner, self.remote.statuses()
+        pool = dict.fromkeys(("all", "missing", "deleted", "with_stored_address", "received", "sent", "conversation"), 0)
+        todo = dict.fromkeys(pool, 0)                     # of these, the ones the next run would ask for
+        for mid, *group in self.db().execute("""
+                select mm.media_id, 1, max(mm.file_relpath is null), max(m.recovery_status<>'live'), max(coalesce(mm.url,'')<>''),
+                       max(m.sender_id is not ?), max(m.sender_id is ?), max(m.conv_id is ?)
+                from message_media mm join messages m on m.id=mm.message_id
+                where mm.media_id is not null and mm.key_b64 is not null and mm.iv_b64 is not null group by 1""",
+                (owner, owner, p.get("conv") or "")):
+            ask = status.get(mid, "failed") == "failed"
+            for k, member in zip(pool, group):
+                pool[k] += member
+                todo[k] += member and ask
+        return {"summary": self.remote.summary(), "pool": pool, "todo": todo, "attempted": len(status),
+                "job": self.remote_job(p), "last_run": self._last_run()}
+
+    def _last_run(self) -> Optional[Dict]:
+        """How the last download run of this case ended.  Read from the custody log, so it outlives the program."""
+        row = self.q("select ts, action, detail from custody where action like 'remote-media-fetch%' order by seq desc limit 1")
+        if not row or self._job.get("running"):
+            return None
+        d = self._j(row[0]["detail"]) or {}
+        out = {"ts": row[0]["ts"], **{k: d.get(k) for k in ("started", "scope", "conversation", "items", "recovered", "left", "outcome", "message")}}
+        if row[0]["action"] == "remote-media-fetch-started":
+            out.update(outcome="cut off", message="The program was closed while this run was going. Everything it had already fetched is kept.")
+        elif not out["outcome"]:                          # logged by a version before 1.3.1
+            out.update(outcome="no connection" if d.get("stopped") else "finished", message=str(d.get("stopped") or ""), items=d.get("asked"))
+        return out
+
+    def remote_job(self, p=None):
+        """The download run now going, or how the last one of this session ended.  Asked for about once a second."""
+        return {**self._job, "now": time.time()}
+
+    def remote_media(self, p):
+        """Recovered files, each with the first message that carries it; newest message first."""
+        offset, limit = max(0, int(p.get("offset") or 0)), min(500, max(1, int(p.get("limit") or 120)))
+        if not self.remote.exists():
+            return {"total": 0, "rows": []}
+        c = self.remote.db()
+        recs = {r["media_id"]: dict(r) for r in c.execute("select media_id, type, path, members, plain_size from remote_media where status='recovered'")}
+        c.close()
+        first: Dict[str, Dict] = {}
+        for r in self.db().execute("""select mm.media_id, m.id, m.conv_id, m.sender_id, m.created_ts, m.recovery_status from message_media mm
+                                      join messages m on m.id=mm.message_id where mm.media_id is not null order by m.created_ts"""):
+            if r[0] in recs and r[0] not in first:
+                first[r[0]] = {k: r[k] for k in ("id", "conv_id", "sender_id", "created_ts", "recovery_status")}
+        order = sorted(recs, key=lambda m: (-(first.get(m, {}).get("created_ts") or 0), m))
+        rows = []
+        for mid in order[offset:offset + limit]:
+            r, m = recs[mid], first.get(mid)
+            r["members"] = [{k: x.get(k) for k in ("role", "type", "path")} for x in self._j(r["members"]) or []]
+            r["message"], r["sender"] = m, self.who(m["sender_id"]) if m else None
+            rows.append(r)
+        return {"total": len(order), "rows": rows}
 
     def remote_fetch(self, body):
         """Start a download run in the background.  Requires the explicit acknowledgement flag."""
@@ -1488,34 +1550,48 @@ class Api:
             return {"error": "A download run is already in progress."}
         scope = body.get("scope") if body.get("scope") in ("missing", "deleted", "all") else "missing"
         try:                                   # no number given means "all of them"; the run can be stopped at any time
-            limit = max(1, int(body.get("limit"))) if body.get("limit") else 10 ** 9
+            limit = max(1, int(body.get("limit"))) if body.get("limit") else None
         except (TypeError, ValueError):
-            limit = 10 ** 9
+            limit = None
         conv, mid = body.get("conv") or None, body.get("message_id") or None
-        self._job = {"running": True, "done": 0, "total": None, "recovered": 0, "not_on_server": 0, "failed": 0,
-                     "scope": scope, "conv": conv, "message_id": mid, "label": str(body.get("label") or "")[:120],
-                     "started": __import__("time").time(), "last": None, "error": None}
+        job = self._job = {"id": secrets.token_hex(4), "running": True, "state": "starting", "why": "", "next_try": None, "done": 0, "total": None,
+                           "recovered": 0, "not_on_server": 0, "undecryptable": 0, "failed": 0, "left": None, "bytes": 0,
+                           "scope": scope, "conv": conv, "message_id": mid, "limit": limit, "label": str(body.get("label") or "")[:120],
+                           "started": time.time(), "finished": None, "outcome": None, "message": ""}
         self._job_stop = False
 
-        def prog(i, n, rec):
-            j = self._job
-            j["done"], j["total"], j["last"] = i, n, rec["status"]
-            key = {"recovered": "recovered", "not on server": "not_on_server"}.get(rec["status"], "failed")
-            j[key] += 1
+        def tell(d):
+            job.update(state=d["state"], why=d["why"], next_try=time.time() + d["wait_s"] if d["wait_s"] else None,
+                       done=d["done"], total=d["total"], recovered=d["recovered"], not_on_server=d["not on server"],
+                       undecryptable=d["undecryptable"], failed=d["failed"], left=d["total"] - d["done"] + d["failed"], bytes=d["bytes"])
 
         def work():
             from .. import remote
+            end = {"outcome": "error"}
             try:
-                self._job["result"] = remote.run(self.case_dir, scope=scope, conv=conv, message_id=mid, limit=limit,
-                                                 retry_failed=bool(body.get("retry_failed")), progress=prog,
-                                                 stop=lambda: self._job_stop)
-            except Exception as e:
-                self._job["error"] = str(e)
+                r = remote.run(self.case_dir, scope=scope, conv=conv, message_id=mid, limit=limit or 10 ** 9,
+                               retry_failed=bool(body.get("retry_failed")), tell=tell, stop=lambda: self._job_stop)
+                end = {k: r[k] for k in ("outcome", "message", "left")}
+            except Exception as e:             # shown to the examiner; the run has logged its own end
+                end["message"] = f"{type(e).__name__}: {e}"
             finally:
-                self._job["running"] = False
-                self._job["finished"] = __import__("time").time()
-        threading.Thread(target=work, daemon=True).start()
+                job.update(end, state="ended", why="", next_try=None, finished=time.time())
+                job["running"] = False
+        self._job_thread = threading.Thread(target=work, daemon=True, name="snapinsight-download")
+        self._job_thread.start()
         return {"ok": True}
+
+    @property
+    def downloading(self) -> bool:
+        return bool(self._job.get("running"))
+
+    def stop_download(self, wait: float = 0) -> bool:
+        """Ask a running download to stop.  With ``wait`` seconds, also wait for it to end and log itself."""
+        self._job_stop = True
+        t = self._job_thread
+        if t is not None and wait:
+            t.join(wait)
+        return t is None or not t.is_alive()
 
     def export_package(self, body):
         """Start writing an HTML export package in the background (see snapinsight/export_package.py)."""
@@ -1534,7 +1610,7 @@ class Api:
                                                      date_from=int(body["from"]) if body.get("from") else None,
                                                      date_to=int(body["to"]) if body.get("to") else None,
                                                      include_media=body.get("media", True) is not False, include_recovered=body.get("recovered", True) is not False,
-                                                     make_zip=bool(body.get("zip")), tz_minutes=int(body.get("tzmin") or 0), tz_label=str(body.get("tzlabel") or "UTC")[:60],
+                                                     make_zip=bool(body.get("zip")), zone=zone_rules(body.get("tz") or body.get("tzmin")), tz_label=str(body.get("tzlabel") or "UTC")[:60],
                                                      examiner=str(body.get("examiner") or "")[:120], progress=lambda s: job.__setitem__("step", s))
             except Exception as e:      # reported to the examiner; nothing is left half-claimed
                 import traceback
@@ -1551,7 +1627,7 @@ class Api:
         return j
 
     def remote_stop(self, body):
-        self._job_stop = True
+        self.stop_download()
         return {"ok": True}
 
     # ------------------------------------------------------------ deleted content and the traces it leaves
@@ -1702,12 +1778,9 @@ class Api:
     # ------------------------------------------------------------ analytics
     def analytics(self, p):
         """Message volume by weekday/hour, month and type; optionally for one person."""
-        try:
-            tzmin = max(-840, min(840, int(p.get("tzmin") or 0)))
-        except ValueError:
-            tzmin = 0
+        zone = zone_rules(p.get("tz") or p.get("tzmin"))
         uid = p.get("uid")
-        ck = (uid, tzmin)
+        ck = (uid, tuple(zone))
         cache = self.__dict__.setdefault("_ancache", {})
         if ck in cache:
             return cache[ck]
@@ -1718,7 +1791,7 @@ class Api:
             marks = ",".join("?" * len(convs))
             where += f" and (sender_id=? or conv_id in ({marks}))" if convs else " and sender_id=?"
             args = [uid] + convs
-        shift = f"(created_ts/1000 + {tzmin * 60})"
+        shift = f"({local_ms('created_ts', zone)} / 1000)"
         grid = self._sq(f"""select cast(strftime('%w', {shift}, 'unixepoch') as integer) dow,
                           cast(strftime('%H', {shift}, 'unixepoch') as integer) hour, count(*) n
                           from mem.msg where {where} group by 1,2""", args)
@@ -1742,7 +1815,7 @@ class Api:
                 top.append({"conv_id": c["conv_id"], "name": self.conv_title(c), "kind": c["kind"],
                             "peer": self.who(parts[0]) if len(parts) == 1 else None, "n": st["n"] or 0,
                             "by_owner": st["by_owner"] or 0, "recovered": c["recovered_count"]})
-        cache[ck] = {"tzmin": tzmin, "grid": grid, "months": months, "days": days, "kinds": kinds, "totals": tot, "peak": peak, "top": top}
+        cache[ck] = {"grid": grid, "months": months, "days": days, "kinds": kinds, "totals": tot, "peak": peak, "top": top}
         return cache[ck]
 
     # ------------------------------------------------------------ media recovery
@@ -1935,10 +2008,10 @@ class Api:
             where.append("cached_story_snaps>0")
         if p.get("fof") in ("1", "0"):          # stories the app showed because their owner is a friend of a friend
             where.append("coalesce(is_friend_of_friend,0)=?"); args.append(int(p["fof"]))
-        if p.get("from"):
-            where.append("latest_post_time_from_seq>=?"); args.append(p["from"])
-        if p.get("to"):
-            where.append("latest_post_time_from_seq<=?"); args.append(p["to"])
+        for k, sign in (("from", ">="), ("to", "<=")):      # moments; the column holds UTC as text (2024-05-01T18:29:59+00:00)
+            if p.get(k):
+                where.append(f"latest_post_time_from_seq{sign}strftime('%Y-%m-%dT%H:%M:%S+00:00', ?, 'unixepoch')")
+                args.append(int(p[k]) // 1000)
         w = " and ".join(where)
         off, lim = int(p.get("offset") or 0), min(int(p.get("limit") or 300), 5000)
         try:
@@ -1970,18 +2043,15 @@ class Api:
         return out
 
     def calendar(self, p):
-        """Counts for every day that has anything, in the time zone the viewer chose (tzmin = minutes east of UTC)."""
-        try:
-            tz = int(p.get("tzmin") or 0)
-        except ValueError:
-            tz = 0
-        key = ("cal", tz, p.get("person") or "", p.get("conv") or "")
+        """Counts for every day that has anything, in the time zone the viewer chose, with its clock changes."""
+        zone = zone_rules(p.get("tz") or p.get("tzmin"))
+        key = ("cal", tuple(zone), p.get("person") or "", p.get("conv") or "")
         cache = self.__dict__.setdefault("_cal", {})
         if key in cache:
             return cache[key]
         import time as _t
-        shift, now = tz * 60000, int((_t.time() + 86400) * 1000)
-        day = lambda col: f"strftime('%Y-%m-%d', ({col} + {shift}) / 1000, 'unixepoch')"
+        now = int((_t.time() + 86400) * 1000)
+        day = lambda col: f"strftime('%Y-%m-%d', {local_ms(col, zone)} / 1000, 'unixepoch')"
         days: Dict[str, Dict[str, int]] = {}
 
         def add(rows, field):
@@ -2010,7 +2080,7 @@ class Api:
             except sqlite3.Error:
                 pass
         keys = sorted(days)
-        out = {"days": days, "first": keys[0] if keys else None, "last": keys[-1] if keys else None, "tzmin": tz,
+        out = {"days": days, "first": keys[0] if keys else None, "last": keys[-1] if keys else None,
                "max": max((sum(v.get(k, 0) for k in ("messages", "calls")) for v in days.values()), default=0)}
         cache[key] = out
         return out
@@ -2112,6 +2182,18 @@ class Api:
             kinds = ["message"] + [r["category"] for r in self.q("select distinct category from events")
                                    if (r["category"] or "") not in self.INTERNAL_CATEGORIES]
         lim = min(int(p.get("limit") or 500), 50000)
+        rows = self._timeline_rows(p, kinds, frm, to, lim)
+        if len(rows) > lim or (rows and len(rows) == lim):      # the next portion begins before the last moment of this one,
+            last = rows[lim - 1]["ts"]                          # so everything of that moment belongs to this one
+            rows = [r for r in rows[:lim] if r["ts"] != last] + self._timeline_rows(p, kinds, last, last, -1)
+        if getattr(self, "_event_counts", None) is None:        # the same for every portion
+            self._event_counts = (self.q("select category, count(*) n from events group by 1 order by 2 desc"),
+                                  self.db().execute("select count(*) from events where ts > ?", (int((time.time() + 86400) * 1000),)).fetchone()[0])
+        cats, fut = self._event_counts
+        return {"items": rows, "categories": cats, "future_count": fut}
+
+    def _timeline_rows(self, p, kinds, frm, to, lim):
+        """Messages and events between two moments, newest first; at most `lim` of each (-1: all)."""
         rows = []
         mw, ma = ["created_ts between ? and ?"], [frm, to]
         if p.get("person"):
@@ -2137,10 +2219,7 @@ class Api:
             args += ek
         rows += self.q(sql + " order by ts desc limit ?", args + [lim])
         rows.sort(key=lambda r: -(r["ts"] or 0))
-        cats = self.q("select category, count(*) n from events group by 1 order by 2 desc")
-        import time as _t
-        fut = self.db().execute("select count(*) from events where ts > ?", (int((_t.time() + 86400) * 1000),)).fetchone()[0]
-        return {"items": rows[:lim], "categories": cats, "future_count": fut}
+        return rows
 
     def _places(self):
         """Every coordinate of the case and the places they group into (cached; the case does not change)."""
@@ -2312,11 +2391,12 @@ class Api:
         cov = self.q("""select category, count(*) files, sum(size) bytes, sum(parsed_by is not null) parsed
                         from evidence_files group by 1 order by 3 desc""")
         from ..case import anchor_status_of, CUSTODY_ANCHOR, import_history_of
+        from ..crosscheck import results_of
         anchor = anchor_status_of(self.db(), os.path.join(os.path.dirname(os.path.abspath(self.case_path)), CUSTODY_ANCHOR))
         last_verify = next((c for c in reversed(cust) if c["action"] == "verify"), None)
         return {"files": files, "custody": cust, "chain_ok": chain_ok, "coverage": cov, "anchor": anchor,
                 "last_verify": {"ts": last_verify["ts"], "detail": self._j(last_verify["detail"])} if last_verify else None,
-                "history": import_history_of(self.db()),
+                "history": import_history_of(self.db()), "decoding": results_of(lambda k: self._j(self.meta(k))),
                 "seal": self.meta("evidence_seal_sha256"), "root": self.root,
                 "stages": self._j(self.meta("stage_results")), "log": self._j(self.meta("ingest_log"))}
 
@@ -2430,7 +2510,7 @@ ROUTES = {"/api/overview": "overview", "/api/conversations": "conversations", "/
           "/api/evidence": "evidence", "/api/verify_file": "verify_file", "/api/search": "search",
           "/api/session": "session", "/api/tags": "tags", "/api/provenance": "provenance",
           "/api/person_xrefs": "person_xrefs", "/api/index": "index", "/api/groups": "groups", "/api/msglist": "msglist",
-          "/api/analytics": "analytics", "/api/calls": "calls", "/api/traces": "traces", "/api/account": "account", "/api/calendar": "calendar", "/api/media_usage": "media_usage", "/api/ai_bitmoji": "ai_bitmoji", "/api/export_status": "export_status", "/api/remote": "remote_status", "/api/media_recovery": "media_recovery", "/api/stories": "stories"}
+          "/api/analytics": "analytics", "/api/calls": "calls", "/api/traces": "traces", "/api/account": "account", "/api/calendar": "calendar", "/api/media_usage": "media_usage", "/api/ai_bitmoji": "ai_bitmoji", "/api/export_status": "export_status", "/api/remote": "remote_status", "/api/remote_job": "remote_job", "/api/remote_media": "remote_media", "/api/media_recovery": "media_recovery", "/api/stories": "stories"}
 
 
 CSP = ("default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; "
@@ -2457,8 +2537,8 @@ THUMB_MAX_PIXELS = 50_000_000                     # a larger picture is shown as
 
 
 def make_thumb(src: str, dst: str, size: int = 360) -> bool:
-    """Write a JPEG thumbnail of an evidence picture; False when Pillow is missing or the file is not one of the
-    formats Snapchat stores (the caller then serves the file itself)."""
+    """Write a small copy of a picture (JPEG, or PNG when it has transparency); False when Pillow is missing or the
+    file is not one of the formats Snapchat stores (the caller then serves the file itself)."""
     try:
         from PIL import Image
     except ImportError:
@@ -2469,9 +2549,13 @@ def make_thumb(src: str, dst: str, size: int = 360) -> bool:
                 return False
             if im.format == "JPEG":
                 im.draft("RGB", (size, size))      # decode at reduced scale: much faster
+            clear = im.mode in ("RGBA", "LA", "PA") or "transparency" in im.info
             im.thumbnail((size, size))
             tmp = dst + ".part"
-            im.convert("RGB").save(tmp, "JPEG", quality=78)
+            if clear:                                  # an overlay or sticker keeps its transparency
+                im.convert("RGBA").save(tmp, "PNG")
+            else:
+                im.convert("RGB").save(tmp, "JPEG", quality=78)
         os.replace(tmp, dst)
         return True
     except Exception:
@@ -2568,16 +2652,17 @@ def dispatch(api: Api, method: str, path: str, params: Dict[str, str], body: Opt
                 extra["Content-Disposition"] = attachment_header(os.path.basename(full))
             return 200, ctype, ("file", full), extra
         if path == "/thumb":
-            rel = params.get("rel")
-            full = api._safe(rel)
+            rel, server = params.get("rel"), params.get("src") == "server"
+            full = api.remote.safe_file(rel) if server else api._safe(rel)
             if not full:
                 return 404, "text/plain", b"", {}
-            key = hashlib.sha1(rel.encode()).hexdigest()
+            key = hashlib.sha1((("server:" if server else "") + rel).encode()).hexdigest()
             tp = os.path.join(api.thumb_dir, key + ".jpg")
             if not os.path.exists(tp) and not make_thumb(full, tp):
-                return dispatch(api, "GET", "/file", {"rel": rel})
+                return dispatch(api, "GET", "/remote" if server else "/file", {"rel": rel})
             with open(tp, "rb") as fh:
-                return 200, "image/jpeg", fh.read(), {}
+                data = fh.read()
+            return 200, "image/png" if data.startswith(b"\x89PNG") else "image/jpeg", data, {}
         # static front-end
         rel = "/index.html" if path in ("/", "") else path
         full = os.path.normpath(os.path.join(STATIC, rel.lstrip("/")))

@@ -18,11 +18,23 @@ from __future__ import annotations
 
 import base64
 import struct
+import unicodedata
 import uuid
 from dataclasses import dataclass, field
 from typing import Iterable, Iterator, List, Optional, Sequence, Tuple, Union
 
 WT_VARINT, WT_I64, WT_LEN, WT_SGROUP, WT_EGROUP, WT_I32 = 0, 1, 2, 3, 4, 5
+
+
+def readable(s: str) -> bool:
+    """Is this text, and not bytes that happen to be valid UTF-8?
+
+    Python's isprintable() alone is too strict: emoji and many scripts contain invisible characters (joiners, direction
+    marks, no-break spaces), and emoji newer than Python's Unicode tables count as unassigned.  Control characters and
+    other unassigned code points do not occur in text."""
+    return s.isprintable() or all(
+        c.isprintable() or c in "\r\n\t" or unicodedata.category(c) in ("Cf", "Zs", "Zl", "Zp") or "\U0001F000" <= c <= "\U0001FBFF"
+        for c in s)
 
 
 @dataclass
@@ -50,10 +62,7 @@ class Field:
     @property
     def is_printable_text(self) -> bool:
         s = self.text
-        if not s:
-            return False
-        bad = sum(1 for c in s if not (c.isprintable() or c in "\r\n\t"))
-        return bad == 0
+        return bool(s) and readable(s)
 
     @property
     def as_uuid(self) -> Optional[str]:

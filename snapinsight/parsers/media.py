@@ -1,6 +1,6 @@
 """Media files, the content-cache index, and message attribution.
 
-Chain (validated on this evidence: 403 messages -> cached files):
+Chain:
   arroyo message_content 4.5[].3..2  (21-char media id)
     -> cache_controller.db CACHE_FILE_CLAIM.EXTERNAL_KEY  '<ctx>.<ctx>-<media id>[.<variant>]'
     -> CACHE_KEY  -> files/native_content_manager/com.snap.file_manager_*_SCContent_*/<CACHE_KEY>[_range]
@@ -13,7 +13,7 @@ import re
 from collections import Counter, defaultdict
 from typing import Dict, List
 
-from .. import proto
+from .. import crosscheck, proto
 from . import skip_note
 from ..case import jdump
 from ..evidence import MEDIA_TYPES
@@ -191,6 +191,13 @@ def parse(ctx) -> Dict:
                           "Chat/snap media the cache index references whose file is no longer present (expired or deleted).",
                           "cache_controller.db:CACHE_FILE_CLAIM", "DATA", "created_ts")
     stats["chat_claims_without_file"] = len(missing)
+    check = crosscheck.Files()
+    for rel, kind, typ in case.db.execute("""select distinct file_relpath, media_type, file_type from message_media
+                                             where file_relpath is not null and media_type is not null""").fetchall():
+        check.add({"file_type": typ}, {"media_type": kind}, None, rel)
+    case.set_meta(crosscheck.KEY + check.id, check.result())
+    if check.records:
+        ctx.log(check.sentence())
     # richer tables from the media investigation (decoded ContentAttribution / DeletionReason enums,
     # journal, media packages, bloops, streaming cache, sent/received attribution)
     try:

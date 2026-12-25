@@ -60,8 +60,9 @@ def build_parser():
                     help="missing = not cached on the phone (default); deleted = media of deleted messages; all")
     fm.add_argument("--conversation", help="only this conversation id")
     fm.add_argument("--message", type=int, help="only this message (case message id)")
-    fm.add_argument("--limit", type=int, default=100, help="most media items to ask for in this run (default 100)")
-    fm.add_argument("--retry-failed", action="store_true")
+    fm.add_argument("--limit", type=int, default=100, help="most media items to ask for in this run (default 100; 0 = all of them)")
+    fm.add_argument("--retry-failed", action="store_true",
+                    help="also ask again for items the servers no longer had, or that could not be decrypted")
     fm.add_argument("--i-understand-this-contacts-snapchat-servers", dest="ack", action="store_true",
                     help="required: confirms that the tool may send requests to *.sc-cdn.net")
     r = sub.add_parser("report", help="write an offline HTML report")
@@ -113,9 +114,9 @@ def main(argv=None):
         opts = ingest_options(args)
         st = args.stages.split(",") if args.stages else None
         p = ingest.run(args.evidence, args.case, opts, logger=lambda m: print(m, flush=True), stages=st)
-        how = ("open it in SnapInsight.exe (File > Open case), or: snapinsight-cli gui" if getattr(sys, "frozen", False)
-               else "python snapinsight.py gui")
-        print(f"\nCase written: {p}\nOpen it with:  {how} \"{args.case}\"")
+        how = ("Open it in SnapInsight.exe (File > Open case), or run: snapinsight-cli gui" if getattr(sys, "frozen", False)
+               else "Open it with: python snapinsight.py gui")
+        print(f"\nCase written: {os.path.abspath(p)}\n{how} \"{args.case}\"")
     elif args.cmd == "fetch-media":
         if not args.ack:
             raise SystemExit("This command sends requests to Snapchat's content servers (*.sc-cdn.net). They are plain downloads of\n"
@@ -123,10 +124,21 @@ def main(argv=None):
                              "computer's IP address. Add --i-understand-this-contacts-snapchat-servers to run it.")
         from snapinsight import remote
         case_dir = os.path.dirname(_case_db(args.case))
-        st = remote.run(case_dir, scope=args.scope, conv=args.conversation, message_id=args.message, limit=args.limit,
-                        retry_failed=args.retry_failed,
+        waits = [None]
+
+        def tell(d):
+            if d["state"] == "waiting" and waits[0] != (d["why"], d["wait_s"]):
+                print(f"  waiting: {d['why']}; trying again in {d['wait_s']} s", flush=True)
+            waits[0] = (d["why"], d["wait_s"]) if d["state"] == "waiting" else None
+        st = remote.run(case_dir, scope=args.scope, conv=args.conversation, message_id=args.message, limit=args.limit or 10 ** 9,
+                        retry_failed=args.retry_failed, tell=tell,
                         progress=lambda i, n, rec: print(f"  {i}/{n}  {rec['status']:14} {rec.get('type') or '':5} {rec['media_id']}", flush=True))
-        print(f"\n{st}\nRecovered files: {os.path.join(case_dir, 'remote_media')}   (recorded in the case custody log)")
+        print(f"\nDownload {'finished' if st['outcome'] == 'finished' else 'stopped: ' + st['outcome']}. {st['message']}\n"
+              f"{st['recovered']:,} recovered, {st['not on server']:,} no longer on the servers, {st['undecryptable']:,} not readable, {st['left']:,} left\n"
+              f"Files: {os.path.join(case_dir, 'remote_media')}   (the run is in the case custody log)")
+        if st["left"]:
+            print("Run the same command again to ask for the rest.")
+            sys.exit(3)
     elif args.cmd == "serve":
         from snapinsight.server.app import serve
         serve(_case_db(args.case), port=args.port, open_browser=not args.no_browser)
@@ -159,7 +171,7 @@ def main(argv=None):
         res = export_package.build(case_db, out, conversations=[c for c in (args.chats or "").split(",") if c] or None,
                                    date_from=day(args.date_from, False) if args.date_from else None, date_to=day(args.date_to, True) if args.date_to else None,
                                    include_media=not args.no_media, include_recovered=not args.no_recovered, make_zip=args.zip,
-                                   tz_minutes=tzmin, tz_label="UTC" if not tzmin else "UTC" + args.tz, examiner=args.examiner,
+                                   zone=tzmin, tz_label="UTC" if not tzmin else "UTC" + args.tz, examiner=args.examiner,
                                    progress=lambda s_: print("  " + s_, flush=True))
         print(f"Export written: {res['path']}  ({res['files']} files, {res['bytes']:,} bytes, manifest SHA-256 {res['manifest_sha256']})")
         if res.get("zip"):

@@ -397,16 +397,17 @@ class ReleaseWorkflows(unittest.TestCase):
         self.assertNotIn("contents: write", jobs[0])
         self.assertIn("contents: write", jobs[1])
         self.assertNotIn("pip install", jobs[1], "nothing is installed where the write token is")
+        self.assertNotIn("tests/requirements.txt", text, "what only the tests need never reaches the release build")
 
     def test_lock_file_has_a_hash_for_every_package(self):
-        with open(os.path.join(self.ROOT, "requirements-lock.txt"), encoding="utf-8") as fh:
-            text = fh.read()
         import re
-        pkgs = re.findall(r"(?m)^([A-Za-z0-9_.\-]+)==", text)
-        self.assertGreater(len(pkgs), 5)
-        for block in re.split(r"(?m)^(?=[A-Za-z0-9_.\-]+==)", text):
-            if "==" in block.split("\n")[0]:
-                self.assertIn("--hash=sha256:", block)
+        for file, packages in (("requirements-lock.txt", 5), (os.path.join("tests", "requirements.txt"), 1)):
+            with open(os.path.join(self.ROOT, file), encoding="utf-8") as fh:
+                text = fh.read()
+            self.assertGreaterEqual(len(re.findall(r"(?m)^([A-Za-z0-9_.\-]+)==", text)), packages)
+            for block in re.split(r"(?m)^(?=[A-Za-z0-9_.\-]+==)", text):
+                if "==" in block.split("\n")[0]:
+                    self.assertIn("--hash=sha256:", block, file)
 
 
 if __name__ == "__main__":

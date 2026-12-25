@@ -3,14 +3,31 @@
 "use strict";
 
 // ------------------------------------------------------------------ small chart helpers (no library, text stays readable)
-function tzOffsetMin() {
+// Minutes east of UTC in the zone chosen at the top, at one moment.  Clocks change during the year, so an offset always
+// belongs to a date: a zone has no single offset.
+function tzOffsetMin(ms = Date.now()) {
   if (TZ === "utc") return 0;
   try {
-    const d = new Date(), z = tzName();
-    const parts = Object.fromEntries(new Intl.DateTimeFormat("en-GB", { timeZone: z, hour12: false, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" }).formatToParts(d).map(p => [p.type, p.value]));
-    const asUtc = Date.UTC(+parts.year, +parts.month - 1, +parts.day, +parts.hour % 24, +parts.minute, +parts.second);
-    return Math.round((asUtc - d.getTime()) / 60000);
+    const p = {}; for (const x of dateFmt("parts").formatToParts(new Date(ms))) p[x.type] = +x.value;
+    return Math.round((Date.UTC(p.year, p.month - 1, p.day, p.hour % 24, p.minute, p.second) - Math.floor(ms / 1000) * 1000) / 60000);
   } catch (e) { return 0; }
+}
+// Every clock change of that zone since 2010, written "minutes@from,…", for the counting the case database does.
+const TZ_RULES = new Map();
+function tzRules() {
+  const zone = TZ === "utc" ? "UTC" : tzName() || "";
+  if (!TZ_RULES.has(zone)) {
+    const STEP = 9 * 864e5, end = Date.now() + 400 * 864e5; let t = Date.UTC(2010, 0, 1), off = tzOffsetMin(t);
+    const out = [off + "@0"];
+    for (; TZ !== "utc" && t < end; t += STEP) {
+      const then = tzOffsetMin(t + STEP); if (then === off) continue;
+      let lo = t, hi = t + STEP;                       // the change is after lo and at or before hi: narrow it down to the minute
+      while (hi - lo > 60000) { const mid = lo + Math.floor((hi - lo) / 120000) * 60000; if (tzOffsetMin(mid) === off) lo = mid; else hi = mid; }
+      out.push(then + "@" + hi); off = then;
+    }
+    TZ_RULES.set(zone, out.join(","));
+  }
+  return TZ_RULES.get(zone);
 }
 function tzLabel() { return TZ === "utc" ? "UTC" : (tzName() || "this computer's time zone"); }
 function bars(rows, opts = {}) {
@@ -47,7 +64,7 @@ function durText(s) { if (s === null || s === undefined) return "—"; if (s < 6
 
 // ------------------------------------------------------------------ dashboard
 async function vDashboard() {
-  const [o, an] = await Promise.all([api("/api/overview"), api("/api/analytics", { tzmin: tzOffsetMin() })]);
+  const [o, an] = await Promise.all([api("/api/overview"), api("/api/analytics", { tz: tzRules() })]);
   OV = o; updateNavCounts(o);
   const m = o.messages, c = o.counts, x = o.extra || {}, owner = o.owner || {};
   const acct = Object.fromEntries((o.account || []).map(r => [r.key, r.value]));
@@ -141,7 +158,7 @@ async function vCalls() {
   const draw = () => {
     const q = CALLS.q.toLowerCase();
     const rows = d.calls.filter(c => !q || [(c.peer || {}).name, (c.peer || {}).username, c.conversation, c.call_id].some(v => (v || "").toLowerCase().includes(q)));
-    tb.replaceChildren(...rows.map(c => h("tr", { class: "clickable", onclick: () => callSheet(c) },
+    fillRows(tb, rows, c => h("tr", { class: "clickable", onclick: () => callSheet(c) },
       h("td", { class: "nowrap" }, fmtTs(c.start_ts)),
       h("td", null, c.peer ? h("div", { class: "pcell" }, avatar(c.peer.name, c.peer.id, false, c.peer.avatar), h("div", null, h("a", { href: "#/person/" + c.peer.id, onclick: e => e.stopPropagation(), class: "plain", style: "font-weight:600" }, c.peer.name), h("div", { class: "faint" }, c.peer.username ? "@" + c.peer.username : ""))) : h("span", { class: "faint" }, c.conversation || "Conversation not on device")),
       h("td", null, h("span", { class: "chip" + (c.direction === "incoming" ? " accent" : "") }, c.direction || "?")),
@@ -149,7 +166,7 @@ async function vCalls() {
       h("td", null, h("span", { class: "chip " + (c.result === "answered" ? "ok" : "warn") }, c.result === "missed" ? (c.direction === "outgoing" ? "Not answered" : "Missed") : "Answered")),
       h("td", { class: "num" }, durText(c.duration_s)),
       h("td", null, c.status !== "live" ? h("span", { class: "stamp" }, "RECOVERED") : h("span", { class: "chip ok" }, "live")),
-      h("td", null, provBtn(c.source)))));
+      h("td", null, provBtn(c.source))));
     if (!rows.length) tb.append(h("tr", null, h("td", { colspan: 8, class: "faint" }, "No call matches these filters.")));
     requestAnimationFrame(() => { const c = document.getElementById("callcount"); if (c) c.textContent = `${fmtN(rows.length)} calls`; });
   };
@@ -223,8 +240,7 @@ async function vList(args) {
   const view = LISTS[args[0]] ? args[0] : "saved";
   const sender = args[1] || "";
   if (view !== LIST.view || sender !== LIST.sender) LIST = { conv: "", q: "", view, sender, from: "", to: "", kind: "", status: "", media: false };
-  const PAGE = 200;
-  const query = offset => ({ view, conv: LIST.conv, q: LIST.q, offset, limit: PAGE, sender, kind: LIST.kind, status: LIST.status, media: LIST.media ? "1" : "",
+  const query = offset => ({ view, conv: LIST.conv, q: LIST.q, offset, limit: portion(offset), sender, kind: LIST.kind, status: LIST.status, media: LIST.media ? "1" : "",
     from: LIST.from ? dayStartMs(LIST.from) : "", to: LIST.to ? dayEndMs(LIST.to) : "" });
   const d = await api("/api/msglist", query(0));
   const who = sender && d.rows.length ? d.rows[0].sender : null;
@@ -302,21 +318,21 @@ async function vRecovery() {
 
 // ------------------------------------------------------------------ media fetched from Snapchat's servers (opt-in)
 function remoteUrl(rel) { return "/remote?rel=" + encodeURIComponent(rel); }
-function serverThumb(r, onclick) {
+function serverThumb(r, onclick, shape) {
   const mem = r.members || [];
   const media = mem.find(x => x.role === "media" && x.path), overlay = mem.find(x => x.role === "overlay" && x.path && ["png", "jpeg", "webp"].includes(x.type));
   const type = media ? media.type : r.type, rel = media ? media.path : r.path;
   const AUDIO = ["ogg", "mp3", "aac", "amr", "webm"];
   if (AUDIO.includes(type)) return h("div", { class: "audiorec" }, icon("mic"), h("audio", { controls: true, preload: "none", src: remoteUrl(rel), "aria-label": "Voice note recovered from Snapchat's servers" }),
     h("span", { class: "badge" }, icon("cloud"), "from server"));
-  const inner = type === "mp4" ? videoThumb(remoteUrl(rel), rel) : ["jpeg", "png", "webp", "gif"].includes(type) ? h("img", { src: remoteUrl(rel), alt: "Media recovered from Snapchat's servers", loading: "lazy" }) : icon("file");
-  return h("div", { class: "mthumb server", onclick: onclick || null }, inner, overlay && type !== "mp4" ? h("img", { class: "ov", src: remoteUrl(overlay.path), alt: "" }) : null,
+  const inner = type === "mp4" ? videoThumb(remoteUrl(rel), rel) : ["jpeg", "png", "webp", "gif"].includes(type) ? h("img", { src: serverThumbUrl(rel), alt: "Media recovered from Snapchat's servers", loading: "lazy" }) : icon("file");
+  return h("div", { class: "mthumb server", style: shape || null, onclick: onclick || null }, inner, overlay && type !== "mp4" ? h("img", { class: "ov", src: serverThumbUrl(overlay.path), alt: "" }) : null,
     h("span", { class: "badge" }, icon("cloud"), overlay ? "from server · with overlay" : "from server"));
 }
 function serverRecord(md, m) {
   const r = md.remote;
   if (!md.media_id || !md.key_b64) return h("span", { class: "faint" }, "This item stores no key, so a server copy could not be decrypted.");
-  if (!r) return h("div", null, h("span", { class: "faint" }, "Not asked. "), h("button", { class: "btn", style: "margin-top:4px", onclick: async e => { if (await startFetch({ message_id: m.id, scope: "all", limit: 10 }, "this message's media")) e.currentTarget.replaceWith(h("span", { class: "faint" }, "Requested. Reopen this message in a moment.")); } }, icon("cloud"), "Ask Snapchat's server"));
+  if (!r) return h("div", null, h("span", { class: "faint" }, "Not asked. "), h("button", { class: "btn", style: "margin-top:4px", onclick: async e => { const b = e.currentTarget; if (await startFetch({ message_id: m.id, scope: "all", limit: 10 }, "this message's media")) { b.replaceWith(h("span", { class: "faint" }, "Asking…")); onDownloaded(() => { const d = $(".drawer"); if (d && CHAT.msg === m.id) openMessage(m.id, d, $(".chats")); }); } } }, icon("cloud"), "Ask Snapchat's server"));
   if (r.status !== "recovered") return h("div", null, h("span", { class: "chip" }, r.status), h("div", { class: "faint", style: "font-size:11.5px" }, `Asked ${String(r.fetched_utc || "").replace("T", " ").replace("Z", " UTC")}` + (r.http ? ` · HTTP ${r.http}` : "") + (r.error ? ` · ${r.error}` : "")));
   const hd = r.headers || {};
   return h("div", null, h("span", { class: "chip accent" }, icon("cloud"), "recovered from server"), " ", h("a", { href: remoteUrl(r.path), target: "_blank", rel: "noopener" }, r.path),
@@ -351,55 +367,74 @@ async function startFetch(opts, what) {
     "Files are saved in the case folder (remote_media), never in the evidence, and the run is written to the custody log.",
   ], "Download");
   if (!ok) return false;
-  try { await post("/api/remote_fetch", { ...opts, acknowledged: true }); toast("Download started"); return true; }
+  try { await post("/api/remote_fetch", { ...opts, acknowledged: true }); return true; }
   catch (e) { toast("Not started: " + e.message); return false; }
 }
+function onDownloaded(f) { const hook = j => { if (!j.running) { JOB.hooks.delete(hook); f(j); } }; JOB.hooks.add(hook); }      // once, when the run ends
 async function remotePanel() {
   const box = h("div", { class: "panel", style: "margin-top:16px" });
-  let timer = null;
-  const draw = async () => {
-    if (!box.isConnected && box.childNodes.length) { clearInterval(timer); return; }
-    let d; try { d = await api("/api/remote"); } catch (e) { box.replaceChildren(h("div", { class: "pb err" }, e.message)); return; }
-    const j = d.job || {}, s = d.summary;
-    const got = (s.by_status.find(x => x.status === "recovered") || { n: 0, bytes: 0 });
-    const scope = h("select", { class: "field", "aria-label": "Which media" },
-      h("option", { value: "missing" }, `Media not cached on the phone (${fmtN(d.pool.missing)} items)`),
-      h("option", { value: "deleted" }, `Media of deleted messages (${fmtN(d.pool.deleted)} items)`),
-      h("option", { value: "all" }, `Every media item with a key (${fmtN(d.pool.all)} items)`));
-    const limit = h("select", { class: "field", "aria-label": "How many" }, h("option", { value: "" }, "All of them"), [50, 200, 1000].map(n => h("option", { value: n }, `The newest ${fmtN(n)}`)));
-    const go = h("button", { class: "btn primary", disabled: !!j.running, onclick: async () => { if (await startFetch({ scope: scope.value, limit: limit.value ? +limit.value : "" }, limit.value ? `the newest ${fmtN(+limit.value)} media items` : "every media item in that group")) { draw(); if (!timer) timer = setInterval(draw, 1500); } } }, icon("cloud"), "Download from Snapchat's servers…");
-    const prog = j.running ? h("div", { style: "display:grid;gap:6px" }, h("div", { class: "progress", role: "progressbar", "aria-valuemin": 0, "aria-valuemax": j.total || 0, "aria-valuenow": j.done || 0 }, h("i", { style: `width:${j.total ? (100 * j.done / j.total).toFixed(1) : 2}%` })),
-      h("div", { style: "display:flex;gap:10px;align-items:center;font-size:13px" }, `${fmtN(j.done || 0)} of ${j.total === null ? "…" : fmtN(j.total)} asked · ${fmtN(j.recovered)} recovered · ${fmtN(j.not_on_server)} no longer on the server` + (j.failed ? ` · ${fmtN(j.failed)} failed` : ""),
-        h("button", { class: "btn", onclick: async () => { await post("/api/remote_stop", {}); toast("Stopping after the current item"); } }, "Stop"))) : null;
-    if (!j.running && timer) { clearInterval(timer); timer = null; }
-    box.replaceChildren(h("div", { class: "ph" }, icon("cloud"), h("h3", null, "Recover media from Snapchat's servers"), h("span", { style: "flex:1" }), h("span", { class: "chip warn" }, "uses the network")),
-      h("div", { class: "pb", style: "display:grid;gap:12px" },
-        h("p", { style: "margin:0;max-width:80ch" }, "Each message keeps its media's ID and decryption key even when the file is not on the phone. While Snapchat's servers still hold the file, the tool can download and decrypt it, including media of messages that were deleted from the phone. Snapchat removes server copies after its own retention period, so older items are usually gone."),
-        h("dl", { class: "ledger" },
-          h("div", null, h("dt", null, "Asked so far"), h("dd", null, fmtN(d.attempted))),
-          h("div", null, h("dt", null, "Recovered"), h("dd", null, fmtN(got.n), h("small", null, fmtBytes(got.bytes || 0)))),
-          s.by_status.filter(x => x.status !== "recovered").map(x => h("div", null, h("dt", null, x.status.replace(/^./, c => c.toUpperCase())), h("dd", null, fmtN(x.n)))),
-          h("div", null, h("dt", null, "Not yet asked"), h("dd", null, fmtN(Math.max(0, d.pool.all - d.attempted))))),
-        j.error ? h("div", { class: "err", role: "alert" }, "The last run stopped with an error: " + j.error + ". Nothing was changed in the evidence; you can run it again.") : null,
-        prog || h("div", { class: "facets", style: "margin:0" }, scope, limit, go),
-        d.recovered.length ? [h("h3", { style: "margin:4px 0 0" }, `Recovered from the server (${fmtN(got.n)})`),
-          h("div", { class: "grid gallery" }, d.recovered.map(r => h("div", { class: "tile", role: "button", onclick: () => { if (r.message) { CHAT.msg = r.message.id; location.hash = "#/chats/" + r.message.conv_id; } } },
-            h("div", { class: "im" }, serverThumbPlain(r), r.message && r.message.recovery_status !== "live" ? h("span", { class: "imbadge rec" }, "deleted message") : null),
-            h("div", { class: "cap" }, h("div", { style: "font-weight:600" }, r.sender ? (r.sender.owner ? "Owner" : r.sender.name) : r.type), h("div", { class: "faint" }, r.message ? fmtTs(r.message.created_ts, false) : fmtBytes(r.plain_size))))))] : null));
+  const stats = h("dl", { class: "ledger" }), last = h("div", { class: "lastrun", role: "status" }), running = h("p", { class: "faint", style: "margin:0" }), files = h("div");
+  const SCOPES = [["missing", "Media not cached on the phone"], ["deleted", "Media of deleted messages"], ["all", "Every media item with a key"]];
+  const scope = h("select", { class: "field", "aria-label": "Which media" }, SCOPES.map(([v, l]) => h("option", { value: v }, l)));
+  const limit = h("select", { class: "field", "aria-label": "How many" }, h("option", { value: "" }, "All of them"), [50, 200, 1000].map(n => h("option", { value: n }, `The newest ${fmtN(n)}`)));
+  const go = h("button", { class: "btn primary", type: "button", onclick: () => startFetch({ scope: scope.value, limit: limit.value ? +limit.value : "" }, limit.value ? `the newest ${fmtN(+limit.value)} media items` : "every media item in that group") }, icon("cloud"), "Download from Snapchat's servers…");
+  const form = h("div", { class: "facets", style: "margin:0" }, scope, limit, go);
+  // Everything below is filled in place, so a download that is running never closes a list or resets a choice the examiner is making.
+  const fill = async () => {
+    const d = await api("/api/remote"), by = Object.fromEntries(d.summary.by_status.map(x => [x.status, x])), got = by.recovered || { n: 0, bytes: 0 };
+    const item = (t, n, small) => h("div", null, h("dt", null, t), h("dd", null, fmtN(n), small ? h("small", null, small) : null));
+    stats.replaceChildren(item("Asked so far", d.attempted), item("Recovered", got.n, fmtBytes(got.bytes || 0)), item("No longer on the servers", (by["not on server"] || { n: 0 }).n),
+      ...(by.undecryptable ? [item("Not readable", by.undecryptable.n)] : []), item("Still to ask", d.todo.all));
+    SCOPES.forEach(([v, l], i) => { scope.options[i].textContent = `${l} (${d.todo[v] ? `${fmtN(d.todo[v])} of ${fmtN(d.pool[v])} still to ask` : "all answered"})`; });
+    const r = d.last_run;
+    last.hidden = !r;
+    if (r) {
+      const of = r.items ? ` ${fmtN(r.left ?? 0)} of its ${fmtN(r.items)} items are left.` : "";
+      last.replaceChildren(h("div", null, h("strong", null, `Last run: ${(JOB_END[r.outcome] || "ended").toLowerCase()}`), ` · ${fmtTs(Date.parse(r.ts), false)}.`,
+        r.outcome === "finished" && !r.left ? "" : h("span", null, of + (r.message ? " " + r.message : ""))),
+        r.left || r.outcome === "cut off" ? h("button", { class: "btn sm", type: "button", onclick: () => startFetch({ scope: r.scope || "missing", conv: r.conversation || "" }, "the items that are still without an answer") }, "Continue…") : "");
+    }
   };
-  await draw();
+  const showFiles = async () => {
+    const first = await api("/api/remote_media", { limit: 120 });
+    if (!first.total) { files.replaceChildren(); return; }
+    const tile = r => h("div", { class: "tile", role: "button", tabindex: 0, onclick: () => { if (r.message) { CHAT.msg = r.message.id; location.hash = "#/chats/" + r.message.conv_id; } } },
+      h("div", { class: "im" }, serverThumbPlain(r), r.message && r.message.recovery_status !== "live" ? h("span", { class: "imbadge rec" }, "deleted message") : null),
+      h("div", { class: "cap" }, h("div", { style: "font-weight:600" }, r.sender ? (r.sender.owner ? "Owner" : r.sender.name) : r.type), h("div", { class: "faint" }, r.message ? fmtTs(r.message.created_ts, false) : fmtBytes(r.plain_size))));
+    const grid = h("div", { class: "grid gallery srvgrid" }, first.rows.map(tile));
+    files.replaceChildren(h("h3", { class: "srvhead", style: "margin:4px 0 8px" }, `Recovered from the servers (${fmtN(first.total)})`), grid,
+      autoMore({ total: first.total, noun: "files", count: () => grid.children.length, load: async () => { const n = await api("/api/remote_media", { limit: 120, offset: grid.children.length }); grid.append(...n.rows.map(tile)); return n.rows.length; } }));
+  };
+  let shown = null, ticks = 0;
+  const onJob = j => {
+    if (!box.isConnected) { if (shown !== null) JOB.hooks.delete(onJob); return; }
+    const was = shown; shown = !!j.running;
+    form.hidden = shown; running.hidden = !shown;
+    if (shown) { last.hidden = true; running.textContent = `A download is running: ${fmtN(j.done || 0)} of ${j.total == null ? "…" : fmtN(j.total)} asked. The card at the bottom right shows its progress and can stop it.`; }
+    if ((shown && ++ticks % 10 === 0) || (was && !shown)) fill().catch(() => {});
+    if (was && !shown) showFiles().catch(() => {});
+  };
+  box.append(h("div", { class: "ph" }, icon("cloud"), h("h3", null, "Recover media from Snapchat's servers"), h("span", { style: "flex:1" }), h("span", { class: "chip warn" }, "uses the network")),
+    h("div", { class: "pb", style: "display:grid;gap:12px" },
+      h("p", { style: "margin:0;max-width:80ch" }, "Each message keeps its media's ID and decryption key even when the file is not on the phone. While Snapchat's servers still hold the file, the tool can download and decrypt it, including media of messages that were deleted from the phone. Snapchat removes server copies after its own retention period, so older items are usually gone."),
+      stats, last, running, form, files));
+  running.hidden = true;
+  try { await fill(); await showFiles(); } catch (e) { stats.replaceChildren(h("div", { class: "err", role: "alert" }, "The download records could not be read: " + e.message)); }
+  JOB.hooks.add(onJob);
+  requestAnimationFrame(() => { if (JOB.now) onJob(JOB.now); });
   return box;
 }
+function serverThumbUrl(rel) { return "/thumb?src=server&rel=" + encodeURIComponent(rel); }
 function serverThumbPlain(r) {
   const media = (r.members || []).find(x => x.role === "media" && x.path); const type = media ? media.type : r.type, rel = media ? media.path : r.path;
-  return type === "mp4" ? videoPoster(remoteUrl(rel)) : ["jpeg", "png", "webp", "gif"].includes(type) ? h("img", { src: remoteUrl(rel), loading: "lazy", alt: "" }) : icon("file");
+  return type === "mp4" ? videoPoster(remoteUrl(rel)) : ["jpeg", "png", "webp", "gif"].includes(type) ? h("img", { src: serverThumbUrl(rel), loading: "lazy", alt: "" }) : icon("file");
 }
 
 // ------------------------------------------------------------------ stories
 let STORY = { kind: "", q: "", cached: false, fof: "", from: "", to: "" };
 async function vStories() {
-  const squery = offset => ({ kind: STORY.kind, q: STORY.q, cached: STORY.cached ? "1" : "", fof: STORY.fof, offset, limit: 300,
-    from: STORY.from ? STORY.from + " 00:00:00" : "", to: STORY.to ? STORY.to + " 23:59:59" : "" });
+  const squery = offset => ({ kind: STORY.kind, q: STORY.q, cached: STORY.cached ? "1" : "", fof: STORY.fof, offset, limit: portion(offset),
+    from: STORY.from ? dayStartMs(STORY.from) : "", to: STORY.to ? dayEndMs(STORY.to) : "" });
   const d = await api("/api/stories", squery(0));
   if (!d.kinds.length) return page(head("Stories", "Stories the device knew about."), h("div", { class: "empty-state" }, h("h3", null, "No story records in this case"), "The stories tables were not present or held no rows."));
   const tabs = h("div", { class: "pills" }, h("a", { href: "#/stories", "aria-selected": String(!STORY.kind), onclick: e => { e.preventDefault(); STORY.kind = ""; route(); } }, "All", h("span", { class: "n" }, fmtN(d.kinds.reduce((a, k) => a + k.n, 0)))),
@@ -443,10 +478,10 @@ async function vStories() {
       : h("div", { class: "empty-state" }, h("h3", null, "No story matches these filters"), "Clear a filter to see more."),
     h("h2", null, "Story snaps cached on the device", h("span", { class: "cnt", style: "margin-left:8px;font-size:12px;font-weight:500;color:var(--ink-3)" }, fmtN(d.snaps.length))),
     d.snaps.length ? h("div", { class: "tablewrap", style: "max-height:420px" }, h("table", { class: "t" }, h("thead", null, h("tr", null, h("th", null, "Story"), h("th", null, "Posted by"), h("th", null, "Kind"), h("th", null, "Media ID"), h("th", null, "Source"))),
-      h("tbody", null, d.snaps.map(s => h("tr", null, h("td", null, s.story_display_name || ""), h("td", null, s.poster_user_id ? h("a", { href: "#/person/" + s.poster_user_id }, s.poster_display_name || s.poster_user_id.slice(0, 8)) : (+s.is_mine ? "Owner" : "")), h("td", null, String(s.story_kind_name || "").toLowerCase()), h("td", { class: "mono" }, s.media_id || ""), h("td", null, provBtn(s._source))))))) : h("p", { class: "faint" }, "None."),
+      bodyOf(d.snaps, s => h("tr", null, h("td", null, s.story_display_name || ""), h("td", null, s.poster_user_id ? h("a", { href: "#/person/" + s.poster_user_id }, s.poster_display_name || s.poster_user_id.slice(0, 8)) : (+s.is_mine ? "Owner" : "")), h("td", null, String(s.story_kind_name || "").toLowerCase()), h("td", { class: "mono" }, s.media_id || ""), h("td", null, provBtn(s._source)))))) : h("p", { class: "faint" }, "None."),
     h("h2", null, "Watched in Discover and Spotlight", h("span", { class: "cnt", style: "margin-left:8px;font-size:12px;font-weight:500;color:var(--ink-3)" }, fmtN(d.views.length))),
     d.views.length ? h("div", { class: "tablewrap", style: "max-height:420px" }, h("table", { class: "t" }, h("thead", null, h("tr", null, h("th", null, "Started"), h("th", null, "Creator"), h("th", null, "Title"), h("th", null, "Kind"), h("th", { class: "num" }, "Watched"), h("th", null, "To the end"), h("th", null, "Source"))),
-      h("tbody", null, d.views.map(v => h("tr", null, h("td", { class: "nowrap" }, fmtTs(+v.view_start_ms)), h("td", null, v.creator_display_name || ""), h("td", { class: "wrap" }, v.title || ""), h("td", null, String(v.type_name || "").toLowerCase().replace(/_/g, " ")), h("td", { class: "num" }, v.view_duration_ms ? (v.view_duration_ms / 1000).toFixed(1) + " s" : ""), h("td", null, +v.fully_viewed ? "yes" : ""), h("td", null, provBtn(v._source))))))) : h("p", { class: "faint" }, "None."));
+      bodyOf(d.views, v => h("tr", null, h("td", { class: "nowrap" }, fmtTs(+v.view_start_ms)), h("td", null, v.creator_display_name || ""), h("td", { class: "wrap" }, v.title || ""), h("td", null, String(v.type_name || "").toLowerCase().replace(/_/g, " ")), h("td", { class: "num" }, v.view_duration_ms ? (v.view_duration_ms / 1000).toFixed(1) + " s" : ""), h("td", null, +v.fully_viewed ? "yes" : ""), h("td", null, provBtn(v._source)))))) : h("p", { class: "faint" }, "None."));
 }
 
 // ------------------------------------------------------------------ deleted content & traces
@@ -467,10 +502,10 @@ async function vTraces() {
     cell("Rows recovered in other databases", fmtN(d.other_rows.reduce((a, x) => a + x.n, 0)), d.other_rows.map(x => `${fmtN(x.n)} ${x.status}`).join(" · "), "#/recovered", true));
   const gapT = h("div", { class: "tablewrap", style: "max-height:460px" }, h("table", { class: "t" },
     h("thead", null, h("tr", null, h("th", null, "Conversation"), h("th", { class: "num" }, "Stored"), h("th", { class: "num" }, "Numbers seen"), h("th", { class: "num" }, "Not stored"), h("th", { class: "num" }, "Before the first"), h("th", null, "Largest gap"))),
-    h("tbody", null, n.conversations.map(g => h("tr", { class: "clickable", onclick: () => location.hash = "#/chats/" + g.conv_id },
+    bodyOf(n.conversations, g => h("tr", { class: "clickable", onclick: () => location.hash = "#/chats/" + g.conv_id },
       h("td", null, g.name), h("td", { class: "num" }, fmtN(g.stored)), h("td", { class: "num mono" }, `${g.lowest}–${g.highest}`),
       h("td", { class: "num" }, h("span", { class: "chip tape" }, fmtN(g.missing))), h("td", { class: "num" }, fmtN(g.before_first)),
-      h("td", null, g.largest ? `${fmtN(g.largest.missing)} between ${fmtDate(g.largest.after_ts)} and ${fmtDate(g.largest.before_ts)}` : ""))))));
+      h("td", null, g.largest ? `${fmtN(g.largest.missing)} between ${fmtDate(g.largest.after_ts)} and ${fmtDate(g.largest.before_ts)}` : "")))));
   const msgRows = (rows, extra) => h("div", { class: "tablewrap", style: "max-height:320px" }, h("table", { class: "t" },
     h("thead", null, h("tr", null, h("th", null, "Time"), h("th", null, "Conversation"), h("th", null, "Sender"), h("th", null, "Content"), h("th", null, extra[0]), h("th", null, "Source"))),
     h("tbody", null, rows.map(m => h("tr", { class: "clickable", onclick: () => { CHAT.msg = m.id; location.hash = "#/chats/" + m.conv_id; } },
@@ -490,16 +525,16 @@ async function vTraces() {
     h("h2", null, "Conversations known only from the turn log", h("span", { class: "cnt", style: "margin-left:8px;font-size:12px;font-weight:500;color:var(--ink-3)" }, fmtN(t.total - t.known))),
     h("p", { class: "note" }, `The app keeps a small log of the latest message sent, received and viewed per conversation (turn_db). It names ${fmtN(t.total)} conversations; only ${fmtN(t.known)} of them still exist in the message database. For the rest the log proves that an exchange happened and when, but the identifier alone does not say with whom.`, t.types.length ? " Events: " + t.types.map(x => `${x.t} ${fmtN(x.n)}`).join(" · ") + "." : ""),
     t.only.length ? h("div", { class: "tablewrap", style: "max-height:320px" }, h("table", { class: "t" }, h("thead", null, h("tr", null, h("th", null, "Conversation ID"), h("th", null, "Turn events"), h("th", null, "Latest turn event"), h("th", null, "Also in the send-to store"), h("th", null, "Source"))),
-      h("tbody", null, t.only.map(x => h("tr", null, h("td", { class: "mono nowrap" }, x.conversation_id), h("td", null, String(x.types || "").replace(/,/g, ", ")), h("td", { class: "nowrap" }, fmtTs(+x.last_ms)),
-        h("td", null, (x.sendto || []).map(sx => h("div", { style: "display:flex;gap:6px;align-items:center;white-space:nowrap" }, sx.kind, h("span", { class: "faint" }, fmtTs(+sx.ms, false)), provBtn(sx.source)))), h("td", null, provBtn(x._source))))))) : null,
+      bodyOf(t.only, x => h("tr", null, h("td", { class: "mono nowrap" }, x.conversation_id), h("td", null, String(x.types || "").replace(/,/g, ", ")), h("td", { class: "nowrap" }, fmtTs(+x.last_ms)),
+        h("td", null, (x.sendto || []).map(sx => h("div", { style: "display:flex;gap:6px;align-items:center;white-space:nowrap" }, sx.kind, h("span", { class: "faint" }, fmtTs(+sx.ms, false)), provBtn(sx.source)))), h("td", null, provBtn(x._source)))))) : null,
     t.also_in_sendto ? h("p", { class: "faint" }, `${fmtN(t.also_in_sendto)} of these conversations are also named by a second store (last snap or chat sent, received or viewed), which corroborates that they existed.`) : null,
     t.total - t.known > t.only.length ? h("p", { class: "faint" }, `Showing the ${fmtN(t.only.length)} most recent. `, h("a", { href: "#/artifacts/turn_events" }, "Open the full table")) : null,
     h("h2", null, "Replies to a message that is gone", h("span", { class: "cnt", style: "margin-left:8px;font-size:12px;font-weight:500;color:var(--ink-3)" }, fmtN(d.dangling_replies.length))),
     d.dangling_replies.length ? msgRows(d.dangling_replies, ["Replied to", m => h("span", { class: "mono" }, "message #" + m.quoted_server_id)]) : h("p", { class: "faint" }, "Every reply on the device still has the message it quotes."),
     h("h2", null, "Notifications for a message that is gone", h("span", { class: "cnt", style: "margin-left:8px;font-size:12px;font-weight:500;color:var(--ink-3)" }, fmtN(d.notifications.length))),
     d.notifications.length ? h("div", { class: "tablewrap" }, h("table", { class: "t" }, h("thead", null, h("tr", null, h("th", null, "Received"), h("th", null, "Type"), h("th", null, "About"), h("th", null, "Title"), h("th", null, "Conversation"), h("th", null, "Source"))),
-      h("tbody", null, d.notifications.map(x => h("tr", null, h("td", { class: "nowrap" }, fmtTs(+x.received_ts)), h("td", null, x.type || ""), h("td", null, x.subject && x.subject.id ? h("a", { href: "#/person/" + x.subject.id }, x.subject.name) : ""), h("td", { class: "wrap" }, x.title || ""),
-        h("td", null, x.conversation_id ? h("a", { href: "#/chats/" + x.conversation_id }, x.conversation || x.conversation_id.slice(0, 8)) : ""), h("td", null, provBtn(x._source))))))) : h("p", { class: "faint" }, "None."),
+      bodyOf(d.notifications, x => h("tr", null, h("td", { class: "nowrap" }, fmtTs(+x.received_ts)), h("td", null, x.type || ""), h("td", null, x.subject && x.subject.id ? h("a", { href: "#/person/" + x.subject.id }, x.subject.name) : ""), h("td", { class: "wrap" }, x.title || ""),
+        h("td", null, x.conversation_id ? h("a", { href: "#/chats/" + x.conversation_id }, x.conversation || x.conversation_id.slice(0, 8)) : ""), h("td", null, provBtn(x._source)))))) : h("p", { class: "faint" }, "None."),
     h("h2", null, "Messages without readable content", h("span", { class: "cnt", style: "margin-left:8px;font-size:12px;font-weight:500;color:var(--ink-3)" }, fmtN(d.unreadable.length))),
     d.unreadable.length ? msgRows(d.unreadable, ["State", m => h("span", { class: "chip" }, String(m.state || "").replace(/_/g, " ").toLowerCase())]) : h("p", { class: "faint" }, "None."),
     h("p", { class: "faint", style: "margin-top:18px" }, `${fmtN(d.empty_conversations)} conversations exist in the message database with no message at all, live or recovered. `, h("a", { href: "#/chats" }, "Open Chats and choose “Empty”"), "."));

@@ -14,7 +14,7 @@ import hashlib
 import os
 from typing import Callable, List, Optional, Tuple
 
-from PySide6.QtCore import QObject, Qt, QTimer, QUrl
+from PySide6.QtCore import QObject, Qt, QThread, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtMultimedia import QAudioOutput, QMediaMetaData, QMediaPlayer, QVideoSink
 from PySide6.QtMultimediaWidgets import QVideoWidget
@@ -27,22 +27,15 @@ def _clock(ms: int) -> str:
     return f"{s // 3600:d}:{s % 3600 // 60:02d}:{s % 60:02d}" if s >= 3600 else f"{s // 60:d}:{s % 60:02d}"
 
 
-class PosterMaker(QObject):
-    """One video at a time: load, take the first frame that decodes, save it, move on."""
+class _Previews(QObject):
+    """One video at a time: load, take the first frame that decodes, save it, move on.  Lives in PosterMaker's thread."""
+    made = Signal(object, object)                # what to call, with the preview file (None: no frame could be read)
 
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.queue: List[Tuple[str, str, Callable[[Optional[str]], None]]] = []
-        self.busy = False
-        self.player = QMediaPlayer(self)
-        self.sink = QVideoSink(self)
-        self.player.setVideoSink(self.sink)
-        self.sink.videoFrameChanged.connect(self._frame)
-        self.player.errorOccurred.connect(lambda *_: self._finish(None))
-        self.timer = QTimer(self)
-        self.timer.setSingleShot(True)
-        self.timer.timeout.connect(lambda: self._finish(None))
-        self._cur: Optional[Tuple[str, str, Callable]] = None
+    def __init__(self):
+        super().__init__()
+        self.queue: List[tuple] = []
+        self.current: Optional[tuple] = None
+        self.player = None
 
     @staticmethod
     def cache_path(cache_dir: str, src: str) -> str:
@@ -50,53 +43,98 @@ class PosterMaker(QObject):
         key = hashlib.sha1(f"{src}|{st.st_size}|{int(st.st_mtime)}".encode("utf-8", "replace")).hexdigest()
         return os.path.join(cache_dir, f"v_{key}.jpg")
 
-    def request(self, src: str, cache_dir: str, done: Callable[[Optional[str]], None]):
+    @Slot(str, str, object, object)
+    def add(self, src: str, cache_dir: str, done, wanted):
         try:
             out = self.cache_path(cache_dir, src)
         except OSError:
-            done(None)
+            self.made.emit(done, None)
             return
         if os.path.exists(out):
-            done(out)
+            self.made.emit(done, out)
             return
-        self.queue.append((src, out, done))
+        self.queue.append((src, out, done, wanted))
         self._next()
 
     def _next(self):
-        if self.busy or not self.queue:
-            return
-        self.busy = True
-        self._cur = self.queue.pop(0)
-        self.player.setSource(QUrl.fromLocalFile(self._cur[0]))
-        self.player.play()
-        self.timer.start(6000)
+        while self.queue and self.current is None:
+            job = self.queue.pop(0)
+            if not job[3]():                     # the page that asked has been left
+                continue
+            if self.player is None:              # made here, in this thread; loading the decoders alone takes a while
+                self.player, self.sink, self.timer = QMediaPlayer(self), QVideoSink(self), QTimer(self)
+                self.player.setVideoSink(self.sink)
+                self.sink.videoFrameChanged.connect(self._frame)
+                self.player.errorOccurred.connect(lambda *_: self._finish(None))
+                self.timer.setSingleShot(True)
+                self.timer.timeout.connect(lambda: self._finish(None))
+            self.current = job
+            self.player.setSource(QUrl.fromLocalFile(job[0]))
+            self.player.play()
+            self.timer.start(6000)
 
     def _frame(self, frame):
-        if not self.busy or self._cur is None or not frame.isValid():
+        if self.current is None or not frame.isValid():
             return
         img = frame.toImage()
         if img.isNull():
             return
         if max(img.width(), img.height()) > 640:
             img = img.scaled(640, 640, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-        out = self._cur[1]
+        out = self.current[1]
         os.makedirs(os.path.dirname(out), exist_ok=True)
         self._finish(out if img.save(out, "JPG", 82) else None)
 
     def _finish(self, result: Optional[str]):
-        if not self.busy:
+        if self.current is None:
             return
-        cur, self._cur = self._cur, None
-        self.busy = False
+        job, self.current = self.current, None
         self.timer.stop()
-        self.player.pause()                     # see VideoPlayer.closeEvent: never stop() a player that may be starting
+        self.player.pause()                      # see VideoPlayer.closeEvent: never stop() a player that may be starting
         self.player.setSource(QUrl())
-        if cur:
-            try:
-                cur[2](result)
-            except RuntimeError:
-                pass
+        self.made.emit(job[2], result)
         QTimer.singleShot(0, self._next)
+
+    @Slot()
+    def end(self):
+        self.queue.clear()
+        if self.current is not None:
+            self._finish(None)
+        for part in (self.player, getattr(self, "sink", None), getattr(self, "timer", None)):
+            if part is not None:
+                part.deleteLater()
+        self.player = None
+        QTimer.singleShot(0, self.thread().quit)
+
+
+class PosterMaker(QObject):
+    """Previews of videos, made in a thread of their own: the window never waits for a video."""
+    _ask = Signal(str, str, object, object)
+    _end = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.worker, self.runs_in = _Previews(), QThread(self)
+        self.worker.moveToThread(self.runs_in)
+        self._ask.connect(self.worker.add)
+        self._end.connect(self.worker.end)
+        self.worker.made.connect(self._made)
+        self.runs_in.start(QThread.Priority.LowPriority)
+
+    def request(self, src: str, cache_dir: str, done: Callable[[Optional[str]], None], wanted: Callable[[], bool] = lambda: True):
+        """May be called from any thread.  `done` is called in the window's thread, unless nobody wants the preview by then."""
+        self._ask.emit(src, cache_dir, done, wanted)
+
+    @Slot(object, object)
+    def _made(self, done, path):
+        try:
+            done(path)
+        except RuntimeError:
+            pass                                 # the page or the window is gone
+
+    def close(self):
+        self._end.emit()
+        self.runs_in.wait(5000)
 
 
 FRAME_ALLOWANCE = 48      # title bar and borders the window manager adds around the client area (logical px)

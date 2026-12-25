@@ -140,8 +140,8 @@ class LocationsIsolation(Base):
         self.db("databases/memories.db",
                 "create table memories_snap(_id text, media_id text, create_time int, snap_capture_time int, "
                 "time_zone_id text, latitude real, longitude real)",
-                ("insert into memories_snap values ('a','m',1,1700000000000,'UTC',17.44,78.34)", ) if False else
-                "insert into memories_snap values ('a','m',1,1700000000000,'UTC',17.44,78.34)")
+                ("insert into memories_snap values ('a','m',1,1700000000000,'UTC',38.71,-9.14)", ) if False else
+                "insert into memories_snap values ('a','m',1,1700000000000,'UTC',38.71,-9.14)")
 
     def mbgl_viewport(self, key):
         self.db("files/mbgl-offline.db",
@@ -155,7 +155,7 @@ class LocationsIsolation(Base):
         self.seed_memory()
         self.mbgl_viewport("viewport_info:1,1,1e9")
         got = sml.locations(self.root)
-        self.assertTrue(any(abs(r["lat"] - 17.44) < 1e-6 for r in got))
+        self.assertTrue(any(abs(r["lat"] - 38.71) < 1e-6 for r in got))
 
     def test_nonfinite_zoom_viewport_row_is_skipped(self):
         self.mbgl_viewport("viewport_info:1,1,inf")
@@ -190,7 +190,7 @@ class LocationsIsolation(Base):
         sml.mixer_location = boom
         self.addCleanup(setattr, sml, "mixer_location", orig)
         got = sml.locations(self.root)
-        self.assertTrue(any(abs(r["lat"] - 17.44) < 1e-6 for r in got))
+        self.assertTrue(any(abs(r["lat"] - 38.71) < 1e-6 for r in got))
         self.assertTrue(any("mixer_location" in e for e in sml.LOCATION_ERRORS))
 
     def test_deeply_nested_media_package_json_does_not_abort(self):

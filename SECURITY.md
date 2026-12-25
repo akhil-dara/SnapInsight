@@ -26,15 +26,13 @@ Please do not attach real evidence or anyone's personal data.
 | **Integrity of the case** | Rewriting the intake manifest or the custody log afterwards | The custody log is hash-chained and mirrored, entry by entry, to `custody-anchor.log` beside the case. `verify` re-hashes the evidence, re-derives the intake seal from the manifest and compares it with the seal the custody log recorded, and checks the chain against its anchor. Export packages and `verify` print the log's entry count and last hash so they can be noted outside the case |
 | **Other local users and processes** | Reading the case through the optional local web server | The desktop app opens no port. `serve` binds to 127.0.0.1, answers only requests addressed to itself (no DNS rebinding), and requires a secret from its launch link on every request (an HttpOnly, SameSite=Strict cookie, or a header). Pages cannot be framed |
 | **Network** | Accidental contact with Snapchat or anyone else | Nothing is sent unless the examiner starts *Download from Snapchat's servers*. That feature sends plain HTTPS GETs to `*.sc-cdn.net` only, with no account, cookie or token and no redirects, and writes every download to the custody log |
-| **Build and release** | A substituted dependency or action stealing the release token | CI and releases install only exact, hash-checked versions (`requirements-lock.txt`, `pip --require-hashes`), every action is pinned to a commit, the default token is read-only, and only a separate publish job, which runs nothing from the repository, may write the release. The locked versions are checked against the OSV advisory database; at 1.3.0 none has an open advisory |
+| **Build and release** | A substituted dependency or action stealing the release token | CI and releases install only exact, hash-checked versions (`requirements-lock.txt`, `pip --require-hashes`), every action is pinned to a commit, the default token is read-only, and only a separate publish job, which runs nothing from the repository, may write the release. The locked versions are checked against the OSV advisory database at each release; at 1.3.1 one is open, CVE-2026-137940 in Pillow's ImageMath, which has no fixed version yet and which SnapInsight does not use |
 
 ## Security review
 
-In December 2026 the whole code base was reviewed unit by unit, with an independent second check of every
-finding, a cross-unit pass, an entry-point pass, a variant search and a chain search. It found 42 issues:
-none critical or high, 6 medium (all denial of service by crafted evidence, or the release pipeline) and
-36 low. All 42 are fixed, each with a regression test in `tests/test_hardening_*.py`. The dependency check that
-followed moved Pillow to 13.0 and cryptography to 51.0, whose earlier versions had published flaws.
+Before 1.3.0 the whole code base went through a review by the project itself, not by an outside auditor. It found
+42 issues: none critical or high, 6 medium (denial of service by crafted evidence, or the release pipeline) and
+36 low. All are fixed, each with a regression test in `tests/test_hardening_*.py`. Outside reviews are welcome.
 
 ## Limits
 

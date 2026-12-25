@@ -49,9 +49,9 @@ def build_tree(root):
     meta = fl(1, fl(1, CONV.bytes)) + fl(3, fl(1, fl(1, OWNER.bytes))) + fl(3, fl(1, fl(1, FRIEND.bytes)))
     a.execute("insert into conversation values(?,?,?,?,?,?,?,?)", (str(CONV), meta, "COMMITTED", 1699999999000, 1, 0, None, 0))
     a.execute("insert into feed_entry values(?,?,?,?,?,?)", (str(CONV), None, 0, 1700000005000, 3, 12))
-    rows = [(1, chat_message("hello there", OWNER, seen=[FRIEND]), 1, OWNER),
+    rows = [(1, chat_message("hello there", OWNER, seen=[FRIEND], created=1700000001000), 1, OWNER),
             (2, chat_message("this will be deleted", FRIEND, created=1700000002000), 1, FRIEND),
-            (3, snap_message()[0], 0, FRIEND)]
+            (3, snap_message(created=1700000003000)[0], 0, FRIEND)]
     for mid, blob, ct, sender in rows:
         a.execute("insert into conversation_message values(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                   (str(CONV), mid, mid, blob, "COMMITTED", 1700000000000 + mid * 1000, 0, 0, ct, str(sender), None, None, 0))

@@ -20,7 +20,7 @@ FORMULA = '=HYPERLINK("http://example.com/x","click")'
 
 
 def pt(i, **kw):
-    p = {"id": i, "lat": 17.44, "lon": 78.35, "ts": 1_765_000_000_000, "kind": "place opened", "accuracy": None,
+    p = {"id": i, "lat": 38.71, "lon": -9.14, "ts": 1_765_000_000_000, "kind": "place opened", "accuracy": None,
          "label": "place viewed", "ref": "place profile", "confidence": "high", "source": "files/mbgl-offline.db:resources:1", "place": None}
     p.update(kw)
     return p
@@ -40,7 +40,7 @@ class CsvIsText(unittest.TestCase):
         rows = list(csv.DictReader(io.StringIO(places.to_csv([pt(1, label=FORMULA, place="+1 caller", source="@SUM(1)")], []))))
         self.assertEqual(rows[0]["whose"], "'" + FORMULA)
         self.assertEqual(rows[0]["source"], "'@SUM(1)")
-        self.assertEqual(rows[0]["latitude"], "17.44", "numbers stay numbers")
+        self.assertEqual(rows[0]["latitude"], "38.71", "numbers stay numbers")
 
     @unittest.skipUnless(shutil.which("node"), "node is not installed")
     def test_page_csv_export_cells_cannot_start_a_formula(self):

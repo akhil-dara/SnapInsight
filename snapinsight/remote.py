@@ -12,16 +12,13 @@ Each media item of a message stores (arroyo ``message_content`` 4.5[]):
 * an AES-256 key (32 bytes) and IV (16 bytes),
 * sometimes the full CDN address ``https://<host>/<bucket>/<media id>?bo=..&uc=4``.
 
-The server object is AES-256-CBC ciphertext with PKCS#7 padding.  Proven on
-the reference dataset: for 8 of 8 items that were also in the phone's cache,
-the decrypted download equals the cached file (the cache keeps the padding
-bytes); 24 of 24 further items (never cached, or belonging to messages already
-deleted from the database) decrypted to valid JPEG / MP4 / ZIP files.
+The server object is AES-256-CBC ciphertext with PKCS#7 padding.  Where the
+phone's cache holds the same item, the decrypted download equals the cached
+file (the cache keeps the padding bytes).
 
 The ``bo`` query value is not a signature: it is a tiny fixed protobuf naming
-the storage bucket (13 distinct values over 667 addresses), so the address can
-be rebuilt from the media id when the message does not store it.  Proven on
-12 of 12 items without a stored address.
+the storage bucket, so the address can be rebuilt from the media id when the
+message does not store it.
 
 The request is a plain HTTPS GET of that one object.  No account, cookie or
 token is used, nothing is sent to Snapchat's messaging service, and therefore
@@ -38,10 +35,14 @@ from __future__ import annotations
 import base64
 import datetime as _dt
 import hashlib
+import http.client
 import io
 import json
 import os
+import socket
 import sqlite3
+import ssl
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -50,7 +51,7 @@ import zipfile
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 ALLOWED_SUFFIX = ".sc-cdn.net"
-# (host, bucket path, bo value) in the order they were seen on the reference dataset
+# (host, bucket path, bo value), the most common first
 DEFAULT_BUCKETS: List[Tuple[str, str, str]] = [
     ("cf-st.sc-cdn.net", "o", "EgcyAQ9QBGAB"), ("bolt-gcdn.sc-cdn.net", "u", "EgcyAXRQBGAB"),
     ("cf-st.sc-cdn.net", "d", "EgcyAQRQBGAB"), ("bolt-gcdn.sc-cdn.net", "4", "EgcyAX5QBGAB"),
@@ -197,10 +198,14 @@ def sniff(b: bytes) -> str:
 
 
 # --------------------------------------------------------------------------- the server's own time
+OBJECT_SECONDS = 240.0         # one file may take this long in all
+TOO_LARGE = -3                 # in place of an HTTP status: the object is larger than MAX_DOWNLOAD
+ANSWERS = (200, 404, 410)      # replies that say something about the file; a refusal, a busy server or silence does not
+ASK_HEADERS = {"User-Agent": "Mozilla/5.0", "Accept": "*/*"}
 MAX_DOWNLOAD = 512 << 20       # one encrypted object; a snap's media is far smaller
 MAX_BUNDLE_MEMBER = 256 << 20  # a snap's media or overlay unpacks to far less; a larger member is recorded, not unpacked
 MAX_BUNDLE_TOTAL = 512 << 20   # everything unpacked from one bundle together
-UPLOAD_WINDOW_S = 300           # measured: 90 % of uploads land between 46 s before and 1 s after the message
+UPLOAD_WINDOW_S = 300           # an upload normally lands within seconds before the message
 REWRITE_AFTER_S = 86_400        # saved media later rewritten by the storage shows a Last-Modified months later
 
 
@@ -276,20 +281,30 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def read_capped(r, cap: int) -> bytes:
-    """Read a response body of at most ``cap`` bytes; a larger stated or actual size raises ValueError."""
-    stated = (r.headers.get("Content-Length") if hasattr(r.headers, "get") else None) or ""
-    if stated.strip().isdigit() and int(stated) > cap:
-        raise ValueError(f"the server says the object is {int(stated):,} bytes, more than the {cap:,} allowed")
+def read_capped(r, cap: int, deadline: Optional[float] = None) -> bytes:
+    """Read a whole reply of at most ``cap`` bytes.
+
+    A larger stated or actual size raises ValueError.  A reply that ends before its stated size raises
+    ConnectionError: half a file must never be taken for the file.  ``deadline`` (time.monotonic) bounds the whole
+    reply, because a timeout on the socket alone never ends a reply that keeps dripping."""
+    stated = ((r.headers.get("Content-Length") if hasattr(r.headers, "get") else None) or "").strip()
+    size = int(stated) if stated.isdigit() else None
+    if size is not None and size > cap:
+        raise ValueError(f"the server says the object is {size:,} bytes, more than the {cap:,} allowed")
+    read = getattr(r, "read1", r.read)
     out, n = [], 0
     while True:
-        ch = r.read(min(1 << 20, cap + 1 - n))
+        if deadline is not None and time.monotonic() > deadline:
+            raise TimeoutError(f"the file was still arriving after {OBJECT_SECONDS:g} seconds")
+        ch = read(min(1 << 18, cap + 1 - n))
         if not ch:
             break
         n += len(ch)
         if n > cap:
             raise ValueError(f"the object is larger than the {cap:,} bytes allowed")
         out.append(ch)
+    if size is not None and n < size:
+        raise ConnectionError(f"the connection closed after {n:,} of {size:,} bytes")
     return b"".join(out)
 
 
@@ -314,19 +329,113 @@ def _write_new(folder: str, name: str, data: bytes) -> str:
     raise OSError(f"no free file name for {name}")
 
 
-def http_get(url: str, timeout: float = 40.0) -> Tuple[int, bytes, Dict[str, str]]:
-    """One GET.  No cookies, no credentials, no redirects.  -> (status, body, headers)."""
+def _why(e: BaseException) -> str:
+    """A network error in words an examiner can act on."""
+    e = getattr(e, "reason", None) if isinstance(getattr(e, "reason", None), BaseException) else e
+    if isinstance(e, socket.gaierror):
+        return "the server's name could not be looked up (is this computer online?)"
+    if isinstance(e, ssl.SSLCertVerificationError):
+        return "the server's certificate could not be verified: " + (e.verify_message or str(e))
+    if isinstance(e, (ConnectionResetError, ConnectionAbortedError, http.client.RemoteDisconnected)):
+        return "the server closed the connection without answering"
+    return (str(e) or type(e).__name__)[:200]
+
+
+def http_get(url: str, timeout: float = 30.0) -> Tuple[int, bytes, Dict[str, str]]:
+    """One GET.  No cookies, no credentials, no redirects.  -> (status, body, headers); -1 when nothing answered."""
     if not allowed(url):
         return -2, b"", {"error": "address outside sc-cdn.net refused"}
     opener = urllib.request.build_opener(_NoRedirect)
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "*/*"})
+    req = urllib.request.Request(url, headers=ASK_HEADERS)
     try:
         with opener.open(req, timeout=timeout) as r:
-            return r.status, read_capped(r, MAX_DOWNLOAD), {k.lower(): v for k, v in r.headers.items()}
+            return r.status, read_capped(r, MAX_DOWNLOAD, time.monotonic() + OBJECT_SECONDS), {k.lower(): v for k, v in r.headers.items()}
     except urllib.error.HTTPError as e:
         return e.code, b"", {k.lower(): v for k, v in e.headers.items()}
+    except ValueError as e:
+        return TOO_LARGE, b"", {"error": str(e)}
     except Exception as e:  # network down, TLS error, timeout
-        return -1, b"", {"error": repr(e)[:200]}
+        return -1, b"", {"error": _why(e)}
+
+
+class Connections:
+    """Asks the content servers, keeping one connection per server and worker open between questions.
+
+    An item without a stored address is looked for in about twenty storage buckets, so most of a bulk run is short
+    "not here" replies.  A new TLS connection for each would take several times as long, and is what a busy network
+    drops first.  The rules are those of a single plain GET: only https addresses under sc-cdn.net, the certificate
+    is checked, redirects are not followed, and no cookie, account or token is sent."""
+
+    def __init__(self, timeout: float = 30.0, connect: Optional[Callable] = None):
+        self.timeout = timeout
+        self._tls = None if connect else ssl.create_default_context()
+        self._connect = connect or (lambda host, t: http.client.HTTPSConnection(host, timeout=t, context=self._tls))
+        self._proxy = not connect and bool(urllib.request.getproxies().get("https"))
+        self._mine = threading.local()
+        self._lock, self._open, self._closed = threading.Lock(), set(), False
+
+    def get(self, url: str) -> Tuple[int, bytes, Dict[str, str]]:
+        if not allowed(url):
+            return -2, b"", {"error": "address outside sc-cdn.net refused"}
+        u = urllib.parse.urlsplit(url)
+        if self._proxy and not urllib.request.proxy_bypass(u.hostname):
+            return http_get(url, self.timeout)          # a network that requires a proxy: the system's settings apply
+        try:
+            return self._ask(u.hostname, u.path + ("?" + u.query if u.query else ""))
+        except ValueError as e:
+            self._drop(u.hostname)
+            return TOO_LARGE, b"", {"error": str(e)}
+        except Exception as e:                          # network down, TLS error, timeout, connection lost
+            self._drop(u.hostname)
+            return -1, b"", {"error": _why(e)}
+
+    def _ask(self, host: str, target: str):
+        mine = self._mine.__dict__.setdefault("by_host", {})
+        for _ in range(2):
+            c, kept = mine.get(host), host in mine
+            if c is None:
+                c = mine[host] = self._connect(host, self.timeout)
+                with self._lock:
+                    if self._closed:
+                        raise ConnectionError("the run was stopped")
+                    self._open.add(c)
+            try:
+                c.request("GET", target, headers=ASK_HEADERS)
+                r = c.getresponse()
+                break
+            except (ConnectionError, http.client.BadStatusLine, http.client.CannotSendRequest, ssl.SSLEOFError):
+                self._drop(host)
+                if not kept:
+                    raise
+                # a server may close a connection that was idle for a moment: ask once more on a new one
+        headers = {k.lower(): v for k, v in r.headers.items()}
+        if r.status == 200:
+            body = read_capped(r, MAX_DOWNLOAD, time.monotonic() + OBJECT_SECONDS)
+        else:
+            body, rest = b"", r.read(1 << 16)
+            if len(rest) == 1 << 16:                    # an unusually long error page: not worth reading to its end
+                self._drop(host)
+        r.close()
+        return r.status, body, headers
+
+    def _drop(self, host: str):
+        c = self._mine.__dict__.get("by_host", {}).pop(host, None)
+        if c is not None:
+            with self._lock:
+                self._open.discard(c)
+            c.close()
+
+    def close(self):
+        """Close every connection, also those another thread is waiting on: a stopped run ends at once."""
+        with self._lock:
+            self._closed, todo, self._open = True, list(self._open), set()
+        for c in todo:
+            try:
+                if c.sock is not None:
+                    c.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            c.close()
 
 
 # --------------------------------------------------------------------------- the store next to the case
@@ -339,7 +448,7 @@ class RemoteStore:
     _ready = False
 
     def db(self) -> sqlite3.Connection:
-        c = sqlite3.connect(self.path, timeout=10)
+        c = sqlite3.connect(self.path, timeout=60)
         c.row_factory = sqlite3.Row
         if not self._ready:              # create the tables once per store, not on every lookup
             try:
@@ -364,6 +473,15 @@ class RemoteStore:
             ch = ids[i:i + 900]
             for r in c.execute(f"select * from remote_media where media_id in ({','.join('?' * len(ch))})", ch):
                 out[r["media_id"]] = dict(r)
+        c.close()
+        return out
+
+    def statuses(self) -> Dict[str, str]:
+        """What came of every item asked for so far."""
+        if not self.exists():
+            return {}
+        c = self.db()
+        out = {r[0]: r[1] for r in c.execute("select media_id, status from remote_media")}
         c.close()
         return out
 
@@ -409,16 +527,24 @@ def fetch_one(store: RemoteStore, item: Dict, buckets: List[Tuple[str, str, str]
     body, headers = b"", {}
     for url, how in cands:
         code, body, headers = get(url)
-        rec["tried"].append({"bucket": urllib.parse.urlparse(url).path.split("/")[1], "host": urllib.parse.urlparse(url).hostname, "http": code})
+        if code == -2:                             # evidence named an address that is not Snapchat's: never contacted
+            rec["http"], rec["error"] = rec["http"] or code, "the address stored in the message is outside sc-cdn.net and was not contacted"
+            continue
+        u = urllib.parse.urlparse(url)
+        rec["tried"].append({"bucket": u.path.split("/")[1], "host": u.hostname, "http": code,
+                             **({"tries": headers["x-tries"]} if headers.get("x-tries") else {})})
         rec["http"], rec["url"], rec["address_source"] = code, url, how
-        if code == 200:
-            break
-        if code in (-1, -2, 429) or code >= 500:   # not an answer about this object: stop and report
-            rec["error"] = headers.get("error") or f"HTTP {code}"
+        if code == 200 or code not in ANSWERS:
             break
     rec["tried"] = json.dumps(rec["tried"])
+    if rec["http"] == TOO_LARGE:
+        rec["status"], rec["error"] = "undecryptable", headers.get("error")
+        return rec
     if rec["http"] != 200:
-        rec["status"] = "not on server" if rec["http"] in (403, 404, 410) else "failed"
+        # "Not on server" is said only when every address was asked and each one answered that it has no such file.
+        rec["status"] = "not on server" if rec["http"] in ANSWERS else "failed"
+        if rec["status"] == "failed" and rec["http"] != -2:
+            rec["error"] = headers.get("error") or f"the server refused the request (HTTP {rec['http']})"
         return rec
     rec["headers"] = json.dumps({k: v for k, v in headers.items() if k in KEEP_HEADERS})
     rec["server_last_modified"] = headers.get("last-modified")
@@ -508,38 +634,174 @@ def candidates(case_db: sqlite3.Connection, scope: str = "missing", conv: Option
     return out
 
 
+# --------------------------------------------------------------------------- one run
+TRIES = 4                                    # for one address, while other questions are being answered
+SILENT_TRIES = 5                             # for one address, while nothing at all is answered
+PAUSES = (1, 2, 5, 10, 20, 30, 45, 60)       # seconds between tries; the last one repeats
+PATIENCE, PATIENCE_FEW = 300, 45             # seconds without any answer before a run gives up (a few items: sooner)
+
+
+class _Clock:
+    now = staticmethod(time.monotonic)
+    sleep = staticmethod(time.sleep)
+
+
+class _Line:
+    """The line to the servers that the workers of one run share: who may ask, when to ask again, when to give up.
+
+    A timeout, a dropped connection or a busy server says nothing about the file that was asked for, so the question
+    is asked again.  While other questions are being answered the trouble is with that one address.  When nothing is
+    answered any more the connection is gone, or the server wants a pause: then everybody waits, longer each time,
+    until something is answered or ``patience`` seconds have passed."""
+
+    def __init__(self, get, clock, patience, stop, changed):
+        self.get, self.clock, self.patience, self.stop, self.changed = get, clock, patience, stop, changed
+        self.lock = threading.Lock()
+        self.answered = self.requests = 0
+        self.silent_since: Optional[float] = None
+        self.round, self.open_at = 0, 0.0
+        self.over: Optional[Tuple[str, str]] = None          # (outcome, sentence) once the run must end early
+        self.tries = TRIES, SILENT_TRIES
+
+    def end(self, outcome: str, sentence: str):
+        with self.lock:
+            self.over = self.over or (outcome, sentence)
+
+    def _wait(self, until: Callable[[], float]) -> bool:
+        """Wait until the clock reaches ``until()``; False when the run is over."""
+        while True:
+            if self.stop and self.stop():
+                self.end("stopped", "Stopped by the examiner.")
+            if self.over:
+                return False
+            left = until() - self.clock.now()
+            if left <= 0:
+                return True
+            self.clock.sleep(min(left, 0.25))
+
+    def ask(self, url: str) -> Tuple[int, bytes, Dict[str, str]]:
+        """``get`` with patience: a status outside ANSWERS means that nobody answered about this file."""
+        tries = alone = 0
+        code, body, headers = -1, b"", {"error": "the run was stopped"}
+        while self._wait(lambda: self.open_at):
+            before = self.answered
+            code, body, headers = self.get(url)
+            tries += 1
+            with self.lock:
+                self.requests += 1
+            if code in ANSWERS or code in (-2, TOO_LARGE):
+                self._heard()
+                return code, body, ({**headers, "x-tries": tries} if tries > 1 else headers)
+            others = self.answered > before
+            alone += others
+            pause = self._missed(code, headers, others)
+            if alone >= self.tries[0] or tries >= self.tries[1]:
+                break
+            if pause and not self._wait(lambda t=self.clock.now() + PAUSES[min(alone, len(PAUSES)) - 1]: t):
+                break
+        return code, body, {**headers, "x-tries": tries}
+
+    def _heard(self):
+        with self.lock:
+            self.answered += 1
+            waited, self.silent_since, self.round, self.open_at = self.round, None, 0, 0.0
+        if waited:
+            self.changed("asking", "", 0)
+
+    def _missed(self, code: int, headers: Dict[str, str], others: bool) -> bool:
+        """Note a question without an answer.  True: only this worker pauses; False: everybody does."""
+        why = headers.get("error") or f"HTTP {code}"
+        after = str(headers.get("retry-after") or "").strip()
+        asked = min(int(after), 900) if after.isdigit() else 0
+        with self.lock:
+            now = self.clock.now()
+            if others and not asked:
+                return True
+            if self.silent_since is None:
+                self.silent_since = now
+            silent = now - self.silent_since
+            if silent < self.patience:
+                if now < self.open_at:               # somebody noticed first: this pause is already running
+                    return False
+                wait = max(PAUSES[min(self.round, len(PAUSES) - 1)], asked)
+                self.round, self.open_at = self.round + 1, now + wait
+        if silent >= self.patience:
+            if code == -1:
+                self.end("no connection", f"No answer from Snapchat's servers for {_span(silent)}. Last error: {why}.")
+            else:
+                self.end("refused", f"Snapchat's servers refused the requests (HTTP {code}) for {_span(silent)}.")
+        else:
+            self.changed("waiting", why, wait)
+        return False
+
+
+def _keep_awake(on: bool):
+    """While a run is going, keep Windows from going to sleep by itself: a sleeping computer downloads nothing."""
+    if os.name == "nt":
+        import ctypes
+        ctypes.windll.kernel32.SetThreadExecutionState(ctypes.c_uint(0x80000001 if on else 0x80000000))
+
+
+def unfinished_runs(db: sqlite3.Connection) -> List[Dict]:
+    """Runs whose start is in the custody log and whose end is not: the program was closed, or the PC went down."""
+    started: Dict = {}
+    for action, detail in db.execute("select action, detail from custody where action like 'remote-media-fetch%' order by seq"):
+        d = json.loads(detail or "{}")
+        if action == "remote-media-fetch-started":
+            started[d.get("run")] = d
+        else:
+            started.pop(d.get("run"), None)
+    return list(started.values())
+
+
 def run(case_dir: str, scope: str = "missing", conv: Optional[str] = None, message_id: Optional[int] = None,
         limit: int = 200, delay: float = 0.2, retry_failed: bool = False, progress: Optional[Callable] = None,
-        get: Callable = http_get, stop: Optional[Callable[[], bool]] = None, workers: int = 6) -> Dict:
-    """Fetch a batch, record every outcome, and log the run in the case's custody chain."""
+        get: Optional[Callable] = None, stop: Optional[Callable[[], bool]] = None, workers: int = 6,
+        tell: Optional[Callable[[Dict], None]] = None, clock=_Clock) -> Dict:
+    """Ask for a batch of files, record every answer, and log the run in the case's custody chain.
+
+    Items that got no answer in an earlier run are asked for again; items the server answered about are not, unless
+    ``retry_failed``.  ``progress(n, total, record)`` is called for each item; ``tell(state)`` whenever anything a
+    display shows has changed.  The result says how the run ended (``outcome``, ``message``) and how many items are
+    still without an answer (``left``)."""
     from .case import Case
     case_path = os.path.join(case_dir, "case.snapinsight.db")
     ro = sqlite3.connect(f"file:{urllib.parse.quote(case_path)}?mode=ro", uri=True)
     root = (ro.execute("select value from meta where key='evidence_root'").fetchone() or [None])[0]
     store = RemoteStore(case_dir)
-    done = {}
-    if store.exists():
-        c = store.db()
-        done = {r[0]: r[1] for r in c.execute("select media_id, status from remote_media")}
-        c.close()
-    skip = [m for m, s in done.items() if s in ("recovered", "not on server") or not retry_failed]
+    skip = [m for m, s in store.statuses().items() if s == "recovered" or (s != "failed" and not retry_failed)]
     items = candidates(ro, scope, conv, message_id, limit, skip)
     buckets = learn_buckets(r[0] for r in ro.execute("select url from message_media where url is not null and url<>''"))
     ro.close()
-    stats = {"asked": 0, "recovered": 0, "not on server": 0, "failed": 0, "undecryptable": 0, "bytes": 0, "requests": 0}
-    started = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    # Several downloads at once.  Each worker paces itself; one lock keeps the store and the counters consistent.
-    # A network error or a rate-limit answer stops every worker: the server is never hammered.
-    import threading
-    from concurrent.futures import ThreadPoolExecutor
-    lock = threading.Lock()
-    halt = threading.Event()
-    workers = max(1, min(int(workers or 1), 12))
 
-    def one(it):
-        if halt.is_set() or (stop and stop()):
-            halt.set()
-            return
+    workers = max(1, min(int(workers or 1), 12, max(1, len(items))))
+    started = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    about = {"run": os.urandom(6).hex(), "started": started, "scope": scope, "conversation": conv, "message_id": message_id,
+             "hosts": sorted({b[0] for b in buckets})}
+    lock = threading.Lock()
+    status_of: Dict[str, str] = {}                       # what each item asked for came to
+    size_of: Dict[str, int] = {}
+    shown = {"state": "asking", "why": "", "wait_s": 0}
+
+    def counts() -> Dict:
+        n = {k: 0 for k in ("recovered", "not on server", "undecryptable", "failed")}
+        for s in status_of.values():
+            n[s] += 1
+        return n
+
+    def changed(state=None, why="", wait=0):
+        with lock:
+            if state:
+                shown.update(state=state, why=why, wait_s=wait)
+            now = {**shown, "done": len(status_of), "total": len(items), **counts(), "bytes": sum(size_of.values()),
+                   "requests": line.requests}
+        if tell:
+            tell(now)
+
+    connections = None if get else Connections()
+    line = _Line(get or connections.get, clock, PATIENCE if len(items) > 10 else PATIENCE_FEW, stop, changed)
+
+    def one(it) -> Optional[str]:
         cached = None
         if it.get("file_relpath") and root:
             try:
@@ -547,38 +809,97 @@ def run(case_dir: str, scope: str = "missing", conv: Optional[str] = None, messa
                     cached = fh.read()
             except OSError:
                 cached = None
-        rec = fetch_one(store, it, buckets, get=get, cached_bytes=cached)
-        with lock:
-            if rec["status"] == "failed" and rec["http"] in (-1, 429):
-                if not halt.is_set():
-                    stats["stopped"] = rec["error"]
-                halt.set()
+        try:
+            rec = fetch_one(store, it, buckets, get=line.ask, cached_bytes=cached)
+            if line.over and rec["status"] == "failed":
+                return None                              # the run ended while this one was being asked for
             save(store, rec)
-            stats["asked"] += 1
-            stats[rec["status"]] = stats.get(rec["status"], 0) + 1
-            stats["bytes"] += rec["plain_size"] or 0
-            stats["requests"] += len(json.loads(rec["tried"]))
-            n = stats["asked"]
+        except (OSError, sqlite3.Error) as e:
+            line.end("error", f"The download could not be saved in the case folder: {getattr(e, 'strerror', None) or e}.")
+            return None
+        with lock:
+            status_of[it["media_id"]] = rec["status"]
+            size_of[it["media_id"]] = rec["plain_size"] or 0
+            n = len(status_of)
         if progress:
             progress(n, len(items), rec)
+        changed()
         if delay:
-            time.sleep(delay)
+            clock.sleep(delay)
+        return rec["status"]
 
-    t0 = time.time()
-    if workers == 1:
-        for it in items:
-            one(it)
-            if halt.is_set():
-                break
-    else:
+    def ask_all(todo: List[Dict]):
+        from concurrent.futures import ThreadPoolExecutor, wait
+        turn = iter(todo)
+
+        def worker():
+            while not line.over:
+                if stop and stop():
+                    line.end("stopped", "Stopped by the examiner.")
+                    return
+                with lock:
+                    it = next(turn, None)
+                if it is None:
+                    return
+                one(it)
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="snapinsight-fetch") as pool:
-            list(pool.map(one, items))
-    stats["workers"] = workers
-    stats["seconds"] = round(time.time() - t0, 1)
+            running = {pool.submit(worker) for _ in range(workers)}
+            while running:
+                try:
+                    finished, running = wait(running, timeout=0.3)
+                    if stop and stop():
+                        line.end("stopped", "Stopped by the examiner.")
+                except KeyboardInterrupt:
+                    finished = set()
+                    line.end("stopped", "Stopped by the examiner.")
+                if line.over and connections:
+                    connections.close()                  # do not wait for replies nobody will use
+                for f in finished:
+                    if f.exception():
+                        line.end("error", f"{type(f.exception()).__name__}: {f.exception()}")
+                        raise f.exception()
+
+    if not items:
+        changed("asking")
+        return {"outcome": "finished", "message": "Nothing left to ask for: the servers have already answered about every item in this group.",
+                "items": 0, "asked": 0, **counts(), "left": 0, "bytes": 0, "requests": 0, "workers": 0, "seconds": 0.0}
+
     case = Case(case_path)
-    case.custody("remote-media-fetch", {"started": started, "scope": scope, "conversation": conv, "message_id": message_id,
-                                        "hosts": sorted({b[0] for b in buckets}), **stats,
-                                        "note": "plain HTTPS GET of media objects on Snapchat's CDN; no account, token or receipt"})
-    case.commit()
-    case.close()
+    t0 = time.time()
+    _keep_awake(True)
+    try:
+        for cut in unfinished_runs(case.db):
+            c = store.db()
+            kept = dict(c.execute("select status, count(*) from remote_media where fetched_utc>=? group by 1", (cut.get("started") or "",)))
+            c.close()
+            case.custody("remote-media-fetch-interrupted", {
+                "run": cut.get("run"), "started": cut.get("started"), "items": cut.get("items"), "recorded_since": kept,
+                "note": "no end was logged for this run; the program was probably closed while it was running"})
+        case.custody("remote-media-fetch-started", {**about, "items": len(items), "workers": workers})
+        changed("asking")
+        ask_all(items)
+        again = [it for it in items if status_of.get(it["media_id"]) == "failed"]
+        if again and not line.over:                      # a last try for what stayed without an answer
+            line.tries = 2, 2
+            changed("again")
+            ask_all(again)
+    except BaseException as e:
+        line.end("error", f"{type(e).__name__}: {e}")
+        raise
+    finally:
+        _keep_awake(False)
+        if connections:
+            connections.close()
+        n = counts()
+        left = len(items) - len(status_of) + n["failed"]
+        outcome, message = line.over or ("finished", "Every item was answered." if not left else
+                                         f"{left:,} item{'s' if left > 1 else ''} got no answer; the next run asks for "
+                                         f"{'them' if left > 1 else 'it'} again.")
+        stats = {"outcome": outcome, "message": message, "items": len(items), "asked": len(status_of), **n, "left": left,
+                 "bytes": sum(size_of.values()), "requests": line.requests, "workers": workers,
+                 "seconds": round(time.time() - t0, 1)}
+        case.custody("remote-media-fetch", {**about, **stats,
+                                            "note": "plain HTTPS GET of media objects on Snapchat's CDN; no account, token or receipt"})
+        case.commit()
+        case.close()
     return stats

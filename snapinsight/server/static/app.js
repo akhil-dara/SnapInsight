@@ -55,11 +55,17 @@ const ICONS = {
   cloud: '<path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 10.5a3.8 3.8 0 0 1-.5 7.5z"/><path d="M12 11v6M9.5 14.5 12 17l2.5-2.5"/>',
   pin: '<path d="M12 21s-7-6.5-7-12a7 7 0 0 1 14 0c0 5.5-7 12-7 12z"/><circle cx="12" cy="9" r="2.5"/>',
 };
+const ICON_EL = new Map();               // each drawing is parsed once and copied from then on
 function icon(name, cls = "i") {
-  const s = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-  s.setAttribute("viewBox", "0 0 24 24"); s.setAttribute("class", cls); s.setAttribute("aria-hidden", "true");
-  s.innerHTML = ICONS[name] || ICONS.info; // static, authored SVG only
-  return s;
+  let s = ICON_EL.get(name);
+  if (!s) {
+    s = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    s.setAttribute("viewBox", "0 0 24 24"); s.setAttribute("aria-hidden", "true");
+    s.innerHTML = ICONS[name] || ICONS.info; // static, authored SVG only
+    ICON_EL.set(name, s);
+  }
+  const c = s.cloneNode(true); c.setAttribute("class", cls);
+  return c;
 }
 
 // ------------------------------------------------------------------ dom helpers
@@ -79,32 +85,59 @@ function h(tag, attrs, ...kids) {
   return el;
 }
 const $ = (s, r = document) => r.querySelector(s);
-const fmtN = n => (n ?? 0).toLocaleString("en-US");
+const NUM = new Intl.NumberFormat("en-US");
+const fmtN = n => typeof n === "number" ? NUM.format(n) : String(n ?? 0);
 const fmtBytes = b => { if (!b) return "0 B"; const u = ["B", "KB", "MB", "GB"]; let i = 0; while (b >= 1024 && i < 3) { b /= 1024; i++; } return b.toFixed(i ? 1 : 0) + " " + u[i]; };
 let TZ = localStorage.getItem("si.tz") || "utc";
 let DEVICE_TZ = null; // IANA zone recorded by the device itself (set from the case overview)
 function tzName() { return TZ === "utc" ? "UTC" : (TZ === "device" && DEVICE_TZ ? DEVICE_TZ : undefined); }
 function tzOpt(o) { const z = tzName(); if (z) o.timeZone = z; return o; }
-function tzSuffix(ms) {
+// Building a date formatter is slow (it loads the time zone); using one is fast.  Each kind is built once per zone.
+const DATE_KINDS = {
+  sec: { year: "numeric", month: "short", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false },
+  min: { year: "numeric", month: "short", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false },
+  time: { hour: "2-digit", minute: "2-digit", hour12: false },
+  day: { weekday: "short", year: "numeric", month: "long", day: "numeric" },
+  date: { year: "numeric", month: "short", day: "2-digit" },
+  offset: { timeZoneName: "shortOffset" },
+  parts: { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false },
+  zoned: { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" },
+};
+const DATE_FMT = new Map();
+function dateFmt(kind, zone = tzName()) {
+  const key = kind + " " + (zone || "");
+  let f = DATE_FMT.get(key);
+  if (!f) DATE_FMT.set(key, f = new Intl.DateTimeFormat("en-GB", zone ? { ...DATE_KINDS[kind], timeZone: zone } : DATE_KINDS[kind]));
+  return f;
+}
+const SUFFIX = new Map();                // zone and quarter of an hour -> " UTC+5:30" (clocks change on a quarter)
+function tzSuffix(ms) {                  // the numeric offset, so a time can never be mistaken for UTC
   if (TZ === "utc") return " UTC";
-  try { // numeric offset so a time can never be mistaken for UTC
-    const part = new Intl.DateTimeFormat("en-GB", tzOpt({ timeZoneName: "shortOffset" })).formatToParts(new Date(ms)).find(p => p.type === "timeZoneName");
-    return part ? " " + part.value.replace("GMT", "UTC") : "";
-  } catch (e) { return ""; }
+  const key = (tzName() || "") + " " + Math.floor(ms / 900000);
+  let t = SUFFIX.get(key);
+  if (t === undefined) {
+    try { const part = dateFmt("offset").formatToParts(new Date(ms)).find(p => p.type === "timeZoneName"); t = part ? " " + part.value.replace("GMT", "UTC") : ""; }
+    catch (e) { t = ""; }
+    if (SUFFIX.size > 50000) SUFFIX.clear();
+    SUFFIX.set(key, t);
+  }
+  return t;
 }
-function fmtTs(ms, withSec = true) {
-  if (!ms || ms < 1e11) return "—";
-  const o = tzOpt({ year: "numeric", month: "short", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
-  if (withSec) o.second = "2-digit";
-  return new Date(ms).toLocaleString("en-GB", o) + tzSuffix(ms);
-}
-function fmtTime(ms) { return new Date(ms).toLocaleTimeString("en-GB", tzOpt({ hour: "2-digit", minute: "2-digit", hour12: false })); }
-function fmtDay(ms) { return new Date(ms).toLocaleDateString("en-GB", tzOpt({ weekday: "short", year: "numeric", month: "long", day: "numeric" })); }
-function fmtDate(ms) {
-  if (!ms || ms < 1e11) return "—";
-  return new Date(ms).toLocaleDateString("en-GB", tzOpt({ year: "numeric", month: "short", day: "2-digit" }));
-}
+function fmtTs(ms, withSec = true) { return !ms || ms < 1e11 ? "—" : dateFmt(withSec ? "sec" : "min").format(new Date(ms)) + tzSuffix(ms); }
+function fmtTime(ms) { return dateFmt("time").format(new Date(ms)); }
+function fmtDay(ms) { return dateFmt("day").format(new Date(ms)); }
+function fmtDate(ms) { return !ms || ms < 1e11 ? "—" : dateFmt("date").format(new Date(ms)); }
 function isoTs(ms) { return ms && ms > 1e11 ? new Date(ms).toISOString() : ""; }
+// The number the phone stored, under the time it means, so that anyone can repeat the conversion.
+function epochNote(ms) { return ms && ms > 1e11 ? h("div", { class: "mono faint epoch", title: "The number as stored: Unix time in milliseconds" }, `${ms} · ${isoTs(ms)}`) : null; }
+// Reads a stored number as a time: only in a column about time, and only if it falls in the years a phone can hold.
+function storedTime(col, v) {
+  const n = typeof v === "number" ? v : /^\d{10,17}$/.test(v) ? Number(v) : NaN;
+  if (!(n > 0) || !/time|date|stamp|expir|since|until|created|latest|last|_ts$|^ts$|_at$|At$|_utc$|_ms$/i.test(col)) return null;
+  const units = [[n, "Unix time in milliseconds"], [n * 1000, "Unix time in seconds"], [n / 1000, "Unix time in microseconds"], [n / 1000 - 11644473600000, "microseconds since 1601"]];
+  const hit = units.find(([ms]) => ms > 1262304000000 && ms < 2082758400000);          // 2010 to 2035
+  return hit ? { ms: Math.round(hit[0]), unit: hit[1] } : null;
+}
 const PALETTE = ["#1d3d8f", "#2b7149", "#8f5a06", "#7a2e8e", "#0f6f78", "#9b2f4f", "#4b5a12", "#5b4636"];
 function avatar(name, id, size, rel) {
   // size: falsy = 34px, true/"lg" = 64px, "xl" = 104px.  rel = picture found on the device (never fetched from the network).
@@ -295,6 +328,18 @@ function videoThumb(url, title) {
   const b = h("button", { class: "vbtn", type: "button", title: "Play this video", "aria-label": "Play this video", onclick: e => { e.stopPropagation(); playVideo(url, title); } }, videoPoster(url));
   return b;
 }
+// The box of a picture in a chat has its final shape before the picture arrives, so nothing moves when it does.  A snap is
+// 9:16, whatever size its message gives (see sizeNote); gallery media have the size stored with them.
+function mediaShape(m, md) {
+  const r = m.kind !== "snap" && md.width > 0 && md.height > 0 ? Math.min(3, Math.max(0.4, md.width / md.height)) : 9 / 16;
+  return `aspect-ratio:${r.toFixed(4)}` + (r > 1.1 ? ";--tile:1.5" : "");
+}
+// An iPhone writes the size of its screen in points into the message of a snap, not the size of the picture.
+const IPHONE_POINTS = new Set(["320x568", "375x667", "414x736", "375x812", "414x896", "390x844", "428x926", "393x852", "430x932", "402x874", "440x956", "420x912"]);
+function sizeNote(m, md) {
+  return m.kind === "snap" && (IPHONE_POINTS.has(`${md.width}x${md.height}`) || IPHONE_POINTS.has(`${md.height}x${md.width}`))
+    ? h("div", { class: "faint", style: "font-size:11.5px" }, "The size of an iPhone screen in points, so this snap was most likely taken on an iPhone. It is not the size of the picture. ", basis("INFER")) : null;
+}
 function videoBox(url, title) {
   if (!NATIVE_VIDEO) return h("video", { src: url, controls: true });
   return h("div", { class: "vbox" }, videoThumb(url, title), h("button", { class: "btn primary", onclick: () => playVideo(url, title) }, icon("play"), "Play video"),
@@ -304,24 +349,35 @@ function basis(b) { return b ? h("span", { class: "basis " + b, title: BASIS_HEL
 const BASIS_HELP = {
   SCHEMA: "The meaning is the app's own column name; nothing beyond the name is claimed.",
   APK: "Read from the decompiled Snapchat app (unobfuscated class).",
-  DATA: "Proven by correlation over this evidence or unambiguous content.",
-  PRIOR: "Published by earlier research; not independently proven here.",
+  DATA: "Established by comparison with an independent record of the same fact in Snapchat's own data, or by unambiguous content.",
+  PRIOR: "Published by earlier research; not established independently.",
   INFER: "Best interpretation; treat with caution.",
 };
 
-async function api(path, params = {}) {
+// What a page asks for while it is being opened is dropped when the examiner has already gone on to another page, so the
+// page they want never waits behind the ones they left.
+let OPENING = null;
+async function api(path, params = {}, signal = OPENING?.signal) {
   const u = new URL(path, location.origin);
   for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null && v !== "") u.searchParams.set(k, v);
-  const r = await fetch(u);
-  const j = await r.json();
+  const r = await fetch(u, signal ? { signal } : undefined);
+  const j = parseExact(await r.text());
   if (!r.ok || j.error) throw new Error(j.error || r.statusText);
   return j;
+}
+// A number in JavaScript is exact up to 2^53; IDs and counters in the evidence can be longer.  Those are kept as text,
+// digit for digit.  (The slower reading is used only when the answer holds such a number.)
+function parseExact(text) {
+  if (!/[:[,] ?-?\d{16,}[,\]}]/.test(text)) return JSON.parse(text);
+  return JSON.parse(text, (k, v, at) => typeof v === "number" && !Number.isSafeInteger(v) && at && /^-?\d+$/.test(at.source) ? at.source : v);
 }
 let TOKEN = null;
 async function post(path, body) {
   if (!TOKEN) TOKEN = (await api("/api/session")).token;
   const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json", "X-SI-Token": TOKEN }, body: JSON.stringify(body) });
-  const j = await r.json(); if (!r.ok || j.error) throw new Error(j.error || r.statusText); return j;
+  const j = await r.json(); if (!r.ok || j.error) throw new Error(j.error || r.statusText);
+  LEFT.clear();                                        // the case may have changed
+  return j;
 }
 const TAG_LABELS = ["Evidence", "Of interest", "Exculpatory", "Needs review"];
 function tagEditor(targetType, targetId, current, onSaved) {
@@ -364,7 +420,7 @@ function buildShell() {
   }
   const tz = $("#tzseg");
   for (const [v, l, t] of [["utc", "UTC", "Show every time in UTC"], ["device", "Device", "Show times in the time zone the phone itself recorded"], ["local", "This PC", "Show times in this computer's time zone"]]) {
-    tz.append(h("button", { "data-tz": v, title: t, "aria-pressed": String(TZ === v), onclick: e => { TZ = v; localStorage.setItem("si.tz", v); [...tz.children].forEach(b => b.setAttribute("aria-pressed", String(b === e.currentTarget))); route(); } }, l));
+    tz.append(h("button", { "data-tz": v, title: t, "aria-pressed": String(TZ === v), onclick: e => { TZ = v; LEFT.clear(); localStorage.setItem("si.tz", v); [...tz.children].forEach(b => b.setAttribute("aria-pressed", String(b === e.currentTarget))); route(); } }, l));
   }
   const th = $("#theme");
   const setTheme = t => { document.documentElement.dataset.theme = t; localStorage.setItem("si.theme", t); th.replaceChildren(icon(t === "dark" ? "sun" : "moon")); };
@@ -390,9 +446,25 @@ function head(title, desc, ...actions) {
 function loading() { return page(h("div", { class: "skel", style: "width:40%;height:22px" }), h("div", { class: "skel" }), h("div", { class: "skel", style: "width:80%" }), h("div", { class: "skel", style: "width:60%" })); }
 function errorBox(e) { return page(h("div", { class: "err", role: "alert" }, "This view could not be loaded: " + e.message + ". The case and the evidence are unaffected."), h("div", { style: "margin-top:12px" }, h("button", { class: "btn", onclick: () => { LAST_HASH = null; route(); } }, icon("retry"), "Try again"))); }
 
-let ROUTE_SEQ = 0, LAST_HASH = null;
+let ROUTE_SEQ = 0, LAST_HASH = null, ENTRY = null;
 const SMOOTH = window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth";
-function scrollState(main) { const o = {}; for (const sel of [".page", ".items", ".msgs", ".split > .main", ".split > .list"]) { const el = main.querySelector(sel); if (el) o[sel] = el.scrollTop; } return o; }
+function scrollState(main) { const o = {}; for (const sel of [".page", ".items", ".split > .main", ".split > .list"]) { const el = main.querySelector(sel); if (el) o[sel] = el.scrollTop; } return o; }
+// Back and Forward show a page as it was left: the same rows, the same place, at once.  A page is made anew when its filters
+// were changed somewhere else, and anything that may change the case or how it is shown (a tag, a download, another time
+// zone) empties this store.
+const LEFT = new Map();                                // history entry -> the page that was left there
+function historyEntry() {
+  if (!history.state?.si) history.replaceState({ si: Date.now().toString(36) + Math.random().toString(36).slice(2, 8) }, "");
+  return history.state.si;
+}
+const filtersNow = () => JSON.stringify([MEDIA, MEM, PLC, [...PLC.open], LNK, TL, PEOPLE, CALLS, LIST, STORY, ART_Q]);
+function keepPage(el) {
+  if (!ENTRY || !el || el._shown || el._passing || LEFT.has(ENTRY)) return;       // conversations keep their own place
+  const held = document.activeElement;
+  LEFT.set(ENTRY, { el, hash: LAST_HASH, filters: el._filters, focus: el.contains(held) ? held : null,
+    places: [el, ...el.querySelectorAll(".tablewrap, .items, .main, .list")].filter(x => x.scrollTop || x.scrollLeft).map(x => [x, x.scrollTop, x.scrollLeft]) });
+  while (LEFT.size > 8) LEFT.delete(LEFT.keys().next().value);
+}
 async function route() {
   const my = ++ROUTE_SEQ;   // a slower, older view must never replace a newer one
   const parts = location.hash.replace(/^#\/?/, "").split("/").map(decodeURIComponent);
@@ -402,24 +474,42 @@ async function route() {
   const main = $("#main");
   const sameHash = LAST_HASH === location.hash, sameView = main.dataset.view === id;
   const keep = sameView ? scrollState(main) : null;
+  const entry = historyEntry(), old = main.firstElementChild;
+  let known = null;
+  if (entry !== ENTRY) {
+    keepPage(old);
+    known = LEFT.get(entry);
+    if (known) { LEFT.delete(entry); if (known.hash !== location.hash || known.filters !== filtersNow()) known = null; }
+  } else LEFT.delete(entry);
+  if (!sameView) old?._leaving?.();
   main.setAttribute("aria-busy", "true");
   main.querySelector(".busybar")?.remove();
   main.append(h("div", { class: "busybar", role: "progressbar", "aria-label": "Loading" }));
+  const passing = () => { const el = loading(); el._passing = true; main.replaceChildren(el); };
   let skel = null;
-  if (!main.dataset.view) main.replaceChildren(loading());
-  else if (!sameView) skel = setTimeout(() => { if (my === ROUTE_SEQ) main.replaceChildren(loading()); }, 350);
+  if (!main.dataset.view) passing();
+  else if (!sameView && !known) skel = setTimeout(() => { if (my === ROUTE_SEQ) passing(); }, 350);
   const view = VIEWS[id] || VIEWS.overview;
+  OPENING?.abort(); OPENING = new AbortController();
   let el;
-  try { el = await view(parts.slice(1)); }
-  catch (e) { console.error(e); el = errorBox(e); }
+  if (known) el = known.el;
+  else {
+    try { el = await view(parts.slice(1)); }
+    catch (e) { if (my === ROUTE_SEQ) { console.error(e); el = errorBox(e); el._passing = true; } }
+  }
   clearTimeout(skel);
   if (my !== ROUTE_SEQ) return;
-  main.replaceChildren(el);
+  OPENING = null;
+  if (!known) { if (!el._shown) holdBack(el); el._filters = filtersNow(); }
+  if (el.parentNode === main) for (const x of [...main.children]) { if (x !== el) x.remove(); }     // the page stayed; only its content changed
+  else main.replaceChildren(el);
   main.dataset.view = id;
   main.removeAttribute("aria-busy");
-  if (keep) for (const [sel, top] of Object.entries(keep)) { if (sameHash || sel === ".items" || sel === ".split > .list") { const x = main.querySelector(sel); if (x) x.scrollTop = top; } }
-  if (!sameHash) main.focus({ preventScroll: true });
-  LAST_HASH = location.hash;
+  if (known) { for (const [x, top, left] of known.places) { x.scrollTop = top; x.scrollLeft = left; } known.focus?.focus({ preventScroll: true }); }
+  else if (keep) for (const [sel, top] of Object.entries(keep)) { if (sameHash || sel === ".items" || sel === ".split > .list") { const x = main.querySelector(sel); if (x) x.scrollTop = top; } }
+  if (el._shown) el._shown();                          // the view sets its own place, before the first paint
+  if (!sameHash && !main.contains(document.activeElement)) main.focus({ preventScroll: true });
+  LAST_HASH = location.hash; ENTRY = entry;
 }
 
 // ------------------------------------------------------------------ overview
@@ -501,12 +591,22 @@ function heatmap(days) {
   const start = new Date(first); start.setUTCDate(start.getUTCDate() - start.getUTCDay());
   const max = Math.max(...days.map(d => d.n));
   const wrap = h("div", { class: "heat", role: "img", "aria-label": `Message activity from ${days[0].d} to ${days[days.length - 1].d}` });
-  let wk = null;
+  const iso = t => new Date(t).toISOString().slice(0, 10), DAY = 864e5, HALF_YEAR = 26 * 7 * DAY;
+  let wk = null, next = 0;                                   // days[next]: the first day with messages that is not drawn yet
   for (let d = new Date(start); d <= last; d.setUTCDate(d.getUTCDate() + 1)) {
-    if (d.getUTCDay() === 0) { wk = h("div", { class: "wk" }); wrap.append(wk); }
-    const key = d.toISOString().slice(0, 10); const v = map.get(key);
+    if (d.getUTCDay() === 0) {
+      // half a year or more without a message (a pause, or one wrong date) is one narrow column instead of empty weeks
+      const to = Date.parse(days[next].d);
+      if (next && to - d >= HALF_YEAR) {
+        wrap.append(h("div", { class: "gap", title: `No messages from ${iso(Date.parse(days[next - 1].d) + DAY)} to ${iso(to - DAY)}` }, "⋯"));
+        d.setTime(to - new Date(to).getUTCDay() * DAY);
+      }
+      wk = h("div", { class: "wk" }); wrap.append(wk);
+    }
+    const key = iso(d); const v = map.get(key);
+    if (v) next++;
     const lvl = v ? Math.min(4, 1 + Math.floor(3.999 * Math.sqrt(v.n / max))) : 0;
-    wk.append(h("div", { class: "d" + (v && v.rec ? " rec" : ""), "data-l": lvl, title: `${key}: ${v ? v.n : 0} messages${v && v.rec ? ` (${v.rec} recovered)` : ""}` }));
+    wk.append(h("div", { class: "d" + (v && v.rec ? " rec" : ""), "data-l": lvl, title: `${key}: ${v ? v.n : 0} message${v && v.n === 1 ? "" : "s"}${v && v.rec ? ` (${v.rec} recovered)` : ""}` }));
   }
   requestAnimationFrame(() => { wrap.scrollLeft = wrap.scrollWidth; });
   return h("div", null, wrap, h("div", { class: "heat-legend" }, h("span", null, days[0].d + " to " + days[days.length - 1].d),
@@ -514,20 +614,35 @@ function heatmap(days) {
 }
 
 // ------------------------------------------------------------------ chats
-let CHAT = { list: null, filter: "all", q: "", conv: null, msg: null, show: "all", kind: "" };
-async function vChats(args) {
-  const convId = args[0] || null;
-  if (!CHAT.list) CHAT.list = await api("/api/conversations");
-  const root = h("div", { class: "chats" + (convId ? "" : " no-conv") });
+let CHAT = { list: null, filter: "all", q: "", conv: null, msg: null, show: "all", kind: "", places: new Map() };      // places: where each conversation was left
+let CHATS = null;      // the list on screen: its rows, its place and the keyboard stay in it while conversations are opened
+function chatList() {
+  const root = h("div", { class: "chats" }), rows = new Map(), data = CHAT.list, zone = tzName();
+  let open = null;
   const items = h("div", { class: "items", role: "listbox", "aria-label": "Conversations" });
-  const search = h("input", { class: "field", type: "search", placeholder: "Filter by name or username", value: CHAT.q, "aria-label": "Filter conversations", oninput: e => { CHAT.q = e.target.value; renderList(); } });
+  const search = h("input", { class: "field", type: "search", placeholder: "Filter by name or username", value: CHAT.q, "aria-label": "Filter conversations", oninput: e => { CHAT.q = e.target.value; render(); } });
   const seg = h("div", { class: "seg", role: "group", "aria-label": "Conversation filter" });
   for (const [v, l] of [["all", "Active"], ["unopened", "Unopened"], ["recovered", "Recovered"], ["groups", "Groups"], ["empty", "Empty"]]) {
-    seg.append(h("button", { "aria-pressed": String(CHAT.filter === v), onclick: e => { CHAT.filter = v; [...seg.children].forEach(b => b.setAttribute("aria-pressed", String(b === e.currentTarget))); renderList(); } }, l));
+    seg.append(h("button", { "aria-pressed": String(CHAT.filter === v), onclick: e => { CHAT.filter = v; [...seg.children].forEach(b => b.setAttribute("aria-pressed", String(b === e.currentTarget))); render(); } }, l));
   }
-  function renderList() {
+  const row = c => {
+    const last = c.last;
+    const prev = last ? ((last.sender?.owner ? "You: " : "") + (last.text || last.summary || kindLabel(last.kind))) : "No messages on device";
+    return h("div", { class: "conv" + (c._empty ? " empty" : ""), role: "option", tabindex: 0, "aria-selected": String(c.conv_id === open), title: c.display, "data-id": c.conv_id,
+      onclick: () => { select(c.conv_id); location.hash = "#/chats/" + c.conv_id; } },
+      avatar(c.display, c.conv_id, false, convPic(c)),
+      h("div", { class: "cbody" },
+        h("div", { class: "cl1" }, h("span", { class: "name" }, c.display), h("span", { class: "date" }, c.last_msg_ts ? fmtDate(c.last_msg_ts) : "")),
+        h("div", { class: "cl2" }, h("span", { class: "prev", title: prev }, prev),
+          h("span", { class: "badges" }, c.unopened ? h("span", { class: "chip unopened", title: `${fmtN(c.unopened)} snaps from them the owner has not opened` + (c.oldest_unopened ? ", the oldest from " + fmtDate(c.oldest_unopened) : "") }, icon("camera"), fmtN(c.unopened)) : null,
+            c.pinned ? h("span", { class: "chip", title: "Pinned to the top of the chat list" }, icon("pin")) : null,
+            c.recovered_count ? h("span", { class: "chip tape", title: "Recovered messages" }, "+" + fmtN(c.recovered_count)) : null,
+            c.streak_count ? h("span", { class: "chip warn", title: "Current streak" }, icon("flame"), c.streak_count) : null))));
+  };
+  const rowOf = c => { let r = rows.get(c.conv_id); if (!r) rows.set(c.conv_id, r = row(c)); return r; };
+  const render = () => {
     const q = CHAT.q.toLowerCase();
-    const rows = CHAT.list.conversations.filter(c => {
+    const some = data.conversations.filter(c => {
       if (q && !c.display.toLowerCase().includes(q) && !c.participants.some(p => (p.username || "").toLowerCase().includes(q))) return false;
       const has = c.message_count || c.recovered_count;
       if (CHAT.filter === "all" && !has) return false;
@@ -537,33 +652,145 @@ async function vChats(args) {
       if (CHAT.filter === "empty" && has) return false;
       return true;
     });
-    items.replaceChildren(...rows.map(c => {
-      const last = c.last;
-      const prev = last ? ((last.sender?.owner ? "You: " : "") + (last.text || last.summary || kindLabel(last.kind))) : "No messages on device";
-      return h("div", { class: "conv" + (c._empty ? " empty" : ""), role: "option", tabindex: 0, "aria-selected": String(c.conv_id === convId), title: c.display,
-        onclick: () => location.hash = "#/chats/" + c.conv_id },
-        avatar(c.display, c.conv_id, false, convPic(c)),
-        h("div", { class: "cbody" },
-          h("div", { class: "cl1" }, h("span", { class: "name" }, c.display), h("span", { class: "date" }, c.last_msg_ts ? fmtDate(c.last_msg_ts) : "")),
-          h("div", { class: "cl2" }, h("span", { class: "prev", title: prev }, prev),
-            h("span", { class: "badges" }, c.unopened ? h("span", { class: "chip unopened", title: `${fmtN(c.unopened)} snaps from them the owner has not opened` + (c.oldest_unopened ? ", the oldest from " + fmtDate(c.oldest_unopened) : "") }, icon("camera"), fmtN(c.unopened)) : null,
-              c.pinned ? h("span", { class: "chip", title: "Pinned to the top of the chat list" }, icon("pin")) : null,
-              c.recovered_count ? h("span", { class: "chip tape", title: "Recovered messages" }, "+" + fmtN(c.recovered_count)) : null,
-              c.streak_count ? h("span", { class: "chip warn", title: "Current streak" }, icon("flame"), c.streak_count) : null))));
-    }));
-    if (!rows.length) items.append(h("div", { class: "empty-state", style: "margin:14px" }, h("h3", null, "No conversation matches"), "Clear the filter or choose another view above."));
-  }
-  renderList();
-  const list = h("aside", { class: "convlist" }, h("div", { class: "head" }, search, seg), items);
-  root.append(list);
+    items.replaceChildren(...some.map(rowOf));
+    if (!some.length) items.append(h("div", { class: "empty-state", style: "margin:14px" }, h("h3", null, "No conversation matches"), "Clear the filter or choose another view above."));
+  };
+  const select = id => { rows.get(open)?.setAttribute("aria-selected", "false"); open = id; rows.get(id)?.setAttribute("aria-selected", "true"); };
+  const el = h("aside", { class: "convlist" }, h("div", { class: "head" }, search, seg), items);
+  root.append(el);
+  let top = 0;
+  root._leaving = () => { if (root.isConnected) { top = items.scrollTop; view.remember(); } };
+  const view = { root, render, select, thread: null, fresh: true, usable: () => data === CHAT.list && zone === tzName(),
+    remember: () => { const t = view.thread, at = t && t.win.place(); if (at) CHAT.places.set(t.conv, { ...at, filters: t.filters, n: t.n }); },
+    settle: () => { if (items.scrollTop !== top && !items.scrollTop) items.scrollTop = top; if (view.fresh) { view.fresh = false; rows.get(open)?.scrollIntoView({ block: "nearest" }); } },
+    put: (...kids) => { for (const x of [...root.children]) if (x !== el) x.remove(); root.append(...kids.filter(Boolean)); } };
+  return view;
+}
+
+// ------------------------------------------------------------ a conversation, drawn a stretch at a time
+// One of fifty thousand messages opens as fast as one of fifty: only the part around the reader is drawn, more is added
+// before they reach its edge, and what they have left far behind is let go.  Searching, counting, stepping and exporting
+// work on the messages themselves, never on what happens to be drawn.
+function messageWindow(make) {
+  const STEP = 60, KEEP = 240, AHEAD = 1600;           // messages added at a time; how many stay; how far ahead of the reader, in pixels
+  let list = [], days = [], els = [], a = 0, b = 0;    // list[a..b) is drawn, and els[i - a] is the element of list[i]
+  let whole = false;                                   // everything is being drawn, for a page saved as a file
+  const box = h("div", { class: "msgs", tabindex: 0 });
+  const edge = (label, go) => { const text = h("span", null); const el = h("div", { class: "automore edge" }, text, h("button", { type: "button", class: "btn sm", onclick: go }, label)); el._text = text; return el; };
+  const older = edge("Go to the first message", () => first()), newer = edge("Go to the newest message", () => last());
+  const day = k => days[k] ??= list[k].created_ts ? fmtDay(list[k].created_ts) : "Undated";
+  const paint = () => {
+    older.hidden = a === 0; newer.hidden = b >= list.length;
+    older._text.textContent = `${fmtN(a)} older ${a === 1 ? "entry loads" : "entries load"} as you scroll up`;
+    newer._text.textContent = `${fmtN(list.length - b)} newer ${list.length - b === 1 ? "entry loads" : "entries load"} as you scroll down`;
+  };
+  // The rows of list[i..j), each day named once; the first row names its day unless the row before it is on screen.
+  const dayEl = k => h("div", { class: "day", "data-cont": k && day(k) === day(k - 1) ? "1" : null }, day(k));
+  const build = (i, j, named) => {
+    const f = document.createDocumentFragment(), made = [];
+    for (let k = i; k < j; k++) {
+      if (k === i ? named : day(k) !== day(k - 1)) f.append(dayEl(k));
+      made.push(make(list[k])); f.append(made[made.length - 1]);
+    }
+    return [f, made];
+  };
+  const draw = (i, j) => { a = Math.max(0, i); b = Math.min(list.length, j); const [f, made] = build(a, b, true); els = made; box.replaceChildren(older, f, newer); paint(); };
+  // How many of the drawn entries to let go when `more` are added.  None while text in the conversation is being selected.
+  const spare = more => { const sel = getSelection(); return whole || (sel.type === "Range" && box.contains(sel.anchorNode)) ? 0 : Math.max(0, b - a + more - KEEP); };
+  const cut = (after, before) => {
+    const r = document.createRange(); r.setStartAfter(after); r.setEndBefore(before);
+    const held = document.activeElement, lost = held !== box && box.contains(held) && r.intersectsNode(held);
+    r.deleteContents(); if (lost) box.focus({ preventScroll: true });      // the keyboard stays in the conversation
+  };
+  const up = () => {                                   // older ones, without moving what is being read
+    if (!a) return 0;
+    const from = Math.max(0, a - STEP), n = spare(a - from);
+    if (n) { cut(els[els.length - n - 1], newer); els.length -= n; b -= n; paint(); }      // far below the reader: moves nothing
+    const below = box.scrollHeight - box.scrollTop, head = older.nextElementSibling;
+    if (head && head.dataset.cont) head.remove();
+    const [f, made] = build(from, a, true);
+    older.after(f); els = made.concat(els); a = from; paint();
+    box.scrollTop = box.scrollHeight - below;
+    return made.length;
+  };
+  const down = () => {                                 // newer ones, likewise
+    if (b >= list.length) return 0;
+    const to = Math.min(list.length, b + STEP), n = spare(to - b);
+    if (n) {                                           // above the reader: their place is measured from the end
+      const below = box.scrollHeight - box.scrollTop;
+      cut(older, els[n]); els.splice(0, n); a += n; els[0].before(dayEl(a)); paint();
+      box.scrollTop = box.scrollHeight - below;
+    }
+    const [f, made] = build(b, to, day(b) !== day(b - 1));
+    newer.before(f); els.push(...made); b = to; paint();
+    return made.length;
+  };
+  const near = el => !el.hidden && (el === older ? box.scrollTop < AHEAD : box.scrollHeight - box.scrollTop - box.clientHeight < AHEAD);
+  const fill = el => { if (box.isConnected && near(el) && (el === older ? up : down)()) requestAnimationFrame(() => fill(el)); };
+  const io = new IntersectionObserver(es => es.forEach(e => { if (e.isIntersecting) fill(e.target); }), { root: box, rootMargin: AHEAD + "px 0px" });
+  io.observe(older); io.observe(newer);
+  const last = () => { if (b < list.length) draw(list.length - STEP, list.length); box.scrollTop = box.scrollHeight; };
+  const first = () => { if (a) draw(0, STEP); box.scrollTop = 0; };
+  const need = k => {                                  // make sure list[k] is drawn, and return its element
+    if (k < a - STEP || k >= b + STEP) draw(k - (STEP >> 1), k + (STEP >> 1));
+    else if (k < a) up();
+    else if (k >= b) down();
+    return els[k - a];
+  };
+  const index = id => id == null ? -1 : list.findIndex(m => m.id === id || (m._parts || []).some(p => p.id === id));
+  box.addEventListener("keydown", e => { if (e.ctrlKey || e.altKey || e.metaKey || (e.key !== "Home" && e.key !== "End")) return; e.preventDefault(); e.key === "Home" ? first() : last(); });
+  // Everything, up to a cap: on the screen for Ctrl+A, or apart from it for a file.
+  const rows = async cap => {
+    const n = Math.min(cap, list.length), i = Math.min(a, list.length - n), f = document.createDocumentFragment(), made = [];
+    for (let k = i; k < i + n; k += 200) {
+      const [part, m] = build(k, Math.min(i + n, k + 200), k === i || day(k) !== day(k - 1));
+      f.append(part); made.push(...m); await new Promise(r => setTimeout(r));
+    }
+    return { f, made, i };
+  };
+  older.everything = async cap => { const { f, made } = await rows(cap); return { rows: f, all: made.length === list.length }; };
+  older.loadAll = async cap => { const keep = place(), { f, made, i } = await rows(cap); whole = true; a = i; b = i + made.length; els = made; box.replaceChildren(older, f, newer); paint(); back(keep); return made.length; };
+  older.isDone = () => a === 0 && b >= list.length;
+  // Where the reader is: the entry at the top edge and how far it is from it; at the end also the last entry, which they
+  // stay with as long as it is the last one.  back() returns there after a redraw.
+  const newest = () => list.length ? list[list.length - 1].id : null;
+  const place = () => {
+    if (!els.length || !box.isConnected) return null;
+    const end = box.scrollHeight - box.scrollTop - box.clientHeight < 4 ? newest() : null;
+    const top = box.getBoundingClientRect().top; let lo = 0, hi = els.length - 1;
+    while (lo < hi) { const m = (lo + hi) >> 1; if (els[m].getBoundingClientRect().bottom > top) hi = m; else lo = m + 1; }
+    return { id: list[a + lo].id, off: els[lo].getBoundingClientRect().top - top, end };
+  };
+  const back = p => {
+    const k = p && !(p.end && p.end === newest()) ? index(p.id) : -1;
+    if (k < 0) { last(); return false; }
+    const el = need(k); box.scrollTop += el.getBoundingClientRect().top - box.getBoundingClientRect().top - p.off;
+    return true;
+  };
+  return { box, first, last, place, back, index, set: l => { list = l; days = []; els = []; a = b = 0; whole = false; draw(l.length - STEP, l.length); },
+    list: () => list, show: k => { const el = need(k); el.scrollIntoView({ block: "center" }); return el; } };
+}
+
+async function vChats(args) {
+  const convId = args[0] || null, my = ROUTE_SEQ;
+  if (CHATS && CHATS.usable()) CHATS.select(convId);    // the list answers at once; the messages follow
+  const [, data] = await Promise.all([CHAT.list ? null : api("/api/conversations").then(l => { CHAT.list = l; }), convId ? api("/api/messages", { conv: convId }) : null]);
+  if (my !== ROUTE_SEQ) return null;                    // another page was asked for in the meantime
+  const view = CHATS && CHATS.usable() ? CHATS : (CHATS = chatList());
+  view.select(convId);
+  if (view.fresh) view.render();
+  if (view.root.isConnected) view.remember();
+  const root = view.root;
+  root.classList.toggle("no-conv", !convId);
   if (!convId) {
-    root.append(h("section", { class: "thread" }, h("div", { class: "page" }, h("div", { class: "empty-state" },
+    view.thread = null; root.classList.remove("with-drawer", "list-hidden");
+    view.put(h("section", { class: "thread" }, h("div", { class: "page" }, h("div", { class: "empty-state" },
       h("h3", null, "Choose a conversation"),
       h("p", null, "Messages appear as the account owner saw them. Bubbles with a dashed, hatched outline were recovered from deleted database space (WAL frames, freelist pages or free blocks) and no longer exist in the live database."),
       h("p", null, "Select any bubble to open its forensic record: identifiers, timestamps, who saw or saved it, media keys, and the exact byte location it was read from.")))));
+    root._shown = view.settle;
     return root;
   }
-  const data = await api("/api/messages", { conv: convId });          // the whole conversation; filters below work on it in place
   const all = data.messages;
   const recN = all.filter(m => m.recovery_status !== "live").length;
   const conv = data.conversation;
@@ -585,36 +812,46 @@ async function vChats(args) {
   if (CHAT.fconv !== convId) Object.assign(CHAT, { fconv: convId, find: "", sender: "", saved: false, media: false, reacted: false, unopened: false, from: "", to: "" });
   const kinds = [...new Set(all.map(m => m.kind))];
   const senders = [...new Map(all.filter(m => m.sender_id).map(m => [m.sender_id, m.sender])).entries()];
-  const box = h("div", { class: "msgs", tabindex: 0 });
+  const win = messageWindow(m => messageEl(m, isGroup, owner)), box = win.box;
   const count = h("span", { class: "fcount" });
-  let shown = all;
+  let shown = all, recs = [];
+  let from = null, to = null;                           // the chosen days, as moments in the zone shown
   const pass = m => (!CHAT.kind || m.kind === CHAT.kind) && (CHAT.show === "all" || (CHAT.show === "live") === (m.recovery_status === "live"))
     && (!CHAT.sender || m.sender_id === CHAT.sender) && (!CHAT.saved || m.is_saved) && (!CHAT.media || (m.media || []).length > 0)
     && (!CHAT.reacted || (m.reactions || []).length > 0) && (!CHAT.unopened || (["snap", "media"].includes(m.kind) && !m.opened && m.sender_id !== owner))
-    && (!CHAT.from || m.created_ts >= dayStartMs(CHAT.from)) && (!CHAT.to || m.created_ts <= dayEndMs(CHAT.to))
+    && (from === null || m.created_ts >= from) && (to === null || m.created_ts <= to)
     && (!CHAT.find || ((m.text || "") + " " + (m.summary || "") + " " + ((m.details && m.details.captions) || []).join(" ")).toLowerCase().includes(CHAT.find.toLowerCase()));
+  const filterKey = () => JSON.stringify([CHAT.kind, CHAT.show, CHAT.sender, CHAT.saved, CHAT.media, CHAT.reacted, CHAT.unopened, CHAT.from, CHAT.to, CHAT.find]);
   const active = () => !!(CHAT.kind || CHAT.show !== "all" || CHAT.sender || CHAT.saved || CHAT.media || CHAT.reacted || CHAT.unopened || CHAT.from || CHAT.to || CHAT.find);
   let recI = -1;
   const stepLabel = h("span", null, "");
-  const step = dir => { const els = [...box.querySelectorAll(".bubble.recovered, .sysline.recovered")]; if (!els.length) return; recI = (recI + dir + els.length) % els.length; els[recI].scrollIntoView({ block: "center" }); els[recI].focus({ preventScroll: true }); stepLabel.textContent = `${recI + 1} of ${els.length} recovered`; };
+  const step = dir => {                                 // every recovered entry, whether it is drawn yet or not
+    if (!recs.length) return;
+    recI = recI < 0 ? (dir > 0 ? 0 : recs.length - 1) : (recI + dir + recs.length) % recs.length;
+    const el = win.show(recs[recI]); (el.matches(".sysline") ? el : el.querySelector(".bubble")).focus({ preventScroll: true });
+    stepLabel.textContent = `${recI + 1} of ${recs.length} recovered`;
+  };
   const clearSlot = h("span", null);
-  const draw = (keepScroll) => {
+  const none = h("div", { class: "empty-state" });
+  // Draws what passes the filters.  When a filter is taken away, the message that was being read stays where it is, now
+  // with its context; when one is added, the newest match is shown.
+  const draw = () => {
+    const had = shown.length, chosen = win.index(CHAT.msg), el = chosen >= 0 && box.isConnected ? box.querySelector('[aria-selected="true"]') : null;
+    const p = win.place();
+    const at = el && el.getBoundingClientRect().bottom > box.getBoundingClientRect().top && el.getBoundingClientRect().top < box.getBoundingClientRect().bottom
+      ? { id: CHAT.msg, off: (el.closest(".row") || el).getBoundingClientRect().top - box.getBoundingClientRect().top } : p;
+    from = CHAT.from ? dayStartMs(CHAT.from) : null; to = CHAT.to ? dayEndMs(CHAT.to) : null;
     shown = all.filter(pass);
-    const frag = document.createDocumentFragment();
-    let lastDay = null;
-    for (const m of bundleParts(shown)) {
-      const day = m.created_ts ? fmtDay(m.created_ts) : "Undated";
-      if (day !== lastDay) { frag.append(h("div", { class: "day" }, day)); lastDay = day; }
-      frag.append(messageEl(m, isGroup, owner));
-    }
-    if (!shown.length) frag.append(h("div", { class: "empty-state" }, h("h3", null, all.length ? "No message matches these filters" : "No messages stored for this conversation"),
-      all.length ? "Clear a filter to see more of the conversation." : "Snapchat deletes chats according to the conversation's retention setting; nothing for this conversation survived in the live database or in recoverable free space."));
-    box.replaceChildren(frag);
+    win.set(bundleParts(shown));
+    recs = []; win.list().forEach((m, i) => { if (m.recovery_status !== "live") recs.push(i); });
+    none.remove();
+    if (!shown.length) { none.replaceChildren(h("h3", null, all.length ? "No message matches these filters" : "No messages stored for this conversation"),
+      all.length ? "Clear a filter to see more of the conversation." : "Snapchat deletes chats according to the conversation's retention setting; nothing for this conversation survived in the live database or in recoverable free space."); box.append(none); }
     const rec = shown.filter(m => m.recovery_status !== "live").length;
     count.textContent = shown.length === all.length ? `${fmtN(all.length)} messages` : `${fmtN(shown.length)} of ${fmtN(all.length)} messages`;
     stepLabel.textContent = rec ? `${fmtN(rec)} recovered` : ""; recI = -1;
     clearSlot.replaceChildren(...[clearFilters(active(), () => { Object.assign(CHAT, { kind: "", show: "all", find: "", sender: "", saved: false, media: false, reacted: false, unopened: false, from: "", to: "" }); route(); })].filter(Boolean));
-    if (!keepScroll) box.scrollTop = box.scrollHeight;
+    if (box.isConnected) { if (shown.length > had && at) win.back(at); else win.last(); }
   };
   const kindSel = h("select", { class: "field", "aria-label": "Message type", onchange: e => { CHAT.kind = e.target.value; draw(); } },
     h("option", { value: "" }, "All types"), ...["text", "snap", "media", "voice_note", "share", "sticker", "status", "notification_item", "story_reply"].filter(k => kinds.includes(k) || k === CHAT.kind).map(k => h("option", { value: k, selected: CHAT.kind === k }, `${kindLabel(k)} (${fmtN(all.filter(m => m.kind === k).length)})`)));
@@ -678,15 +915,26 @@ async function vChats(args) {
         { label: "HTML package of this conversation…", sub: "pages, media, records, SHA-256 manifest", onclick: () => exportDialog({ convs: [conv.conv_id] }) },
         { label: "CSV of the messages shown", sub: "with the filters applied now", onclick: () => exportBtn.click() }], "Export this conversation")),
     meta.length ? h("div", { class: "tools meta" }, ...meta) : "", accountNote(conv.account, { compact: true, key: conv.conv_id }) || "");
-  draw(true);
+  draw();
   thread.append(box);
-  root.append(thread);
-  if (CHAT.msg) root.classList.add("with-drawer");
-  const drawer = h("aside", { class: "drawer", "aria-label": "Forensic record" });
-  root.append(drawer);
-  if (CHAT.msg && all.some(x => x.id === CHAT.msg)) openMessage(CHAT.msg, drawer, root); else { CHAT.msg = null; drawer.remove(); }
-  requestAnimationFrame(() => { const sel = box.querySelector('[aria-selected="true"]'); if (sel) sel.scrollIntoView({ block: "center" }); else box.scrollTop = box.scrollHeight; });
-  root._drawer = drawer;
+  const jump = CHAT.msg && CHAT.msg !== CHAT.onscreen;  // a message was asked for (a link, a search hit), not merely still selected
+  const drawer = CHAT.msg && all.some(x => x.id === CHAT.msg) ? h("aside", { class: "drawer", "aria-label": "Forensic record" }) : null;
+  if (!drawer) CHAT.msg = null;
+  CHAT.onscreen = CHAT.msg;
+  root.classList.toggle("with-drawer", !!drawer);
+  view.put(thread, drawer);
+  const left = CHAT.places.get(convId);
+  view.thread = { conv: convId, win, filters: filterKey(), n: shown.length };
+  if (drawer) openMessage(CHAT.msg, drawer, root);
+  root._shown = () => {
+    view.settle();
+    const k = win.index(CHAT.msg);
+    if (k >= 0 && (jump || !left)) win.show(k);
+    // The same messages again (after a download, another time zone, a look at another page), or more of them because a
+    // filter was taken away: the reader stays where they were.  Otherwise the newest message is shown.
+    else if (left && (left.filters === filterKey() || left.n < shown.length)) win.back(left);
+    else win.last();
+  };
   return root;
 }
 // A long video is stored as several message records (a bundle).  The phone shows one video, so the chat does too:
@@ -725,7 +973,7 @@ function kindLabel(k) {
     voice_note: "Voice note", ad: "Sponsored", map_reaction: "Map reaction", empty: "Empty" })[k] || k;
 }
 function kindIcon(k) { return ({ snap: "camera", media: "image", voice_note: "mic", share: "share", sticker: "sticker", status: "info", notification_item: "bell", story_reply: "reply" })[k] || "chat"; }
-// What one media item is, from field 8 of its media reference (the app's MediaReferenceType; 9 proven on data).
+// What one media item is, from field 8 of its media reference (the app's MediaReferenceType; 9 follows from the files).
 const MTYPE = { image: "Photo", video: "Video", video_no_sound: "Video, no sound", audio: "Voice note", animated_image: "GIF", overlay: "Overlay" };
 function mtypeLabel(t) { return MTYPE[t] || (t ? t.replace(/_/g, " ") : "Media"); }
 function mediaKindNote(m) {          // "Video", "Photo", "2 photos, video": only when every item says what it is
@@ -741,7 +989,7 @@ function messageEl(m, isGroup, owner) {
   const me = m.sender_id === owner;
   const rec = m.recovery_status !== "live";
   const sel = CHAT.msg === m.id;
-  const open = e => { e.stopPropagation(); CHAT.msg = m.id; document.querySelectorAll(".bubble[aria-selected],.sysline[aria-selected]").forEach(x => x.setAttribute("aria-selected", "false")); e.currentTarget.setAttribute("aria-selected", "true"); const root = $(".chats"); let d = $(".drawer"); if (!d) { d = h("aside", { class: "drawer", "aria-label": "Forensic record" }); root.append(d); } root.classList.add("with-drawer"); openMessage(m.id, d, root); };
+  const open = e => { e.stopPropagation(); CHAT.msg = CHAT.onscreen = m.id; document.querySelectorAll('.msgs [aria-selected="true"]').forEach(x => x.setAttribute("aria-selected", "false")); e.currentTarget.setAttribute("aria-selected", "true"); const root = $(".chats"); let d = $(".drawer"); if (!d) { d = h("aside", { class: "drawer", "aria-label": "Forensic record" }); root.append(d); } root.classList.add("with-drawer"); openMessage(m.id, d, root); };
   if (m.kind === "status" || m.kind === "notification_item") {
     const who = m.sender?.name || "";
     const text = m.kind === "notification_item" ? (m.summary || "Notification") : `${who}: ${m.summary || "Status event"}`;
@@ -770,13 +1018,13 @@ function messageEl(m, isGroup, owner) {
       const g = h("div", { class: "medias" });
       for (const md of cached) {
         const isVid = md.file_type === "mp4";
-        g.append(h("div", { class: "mthumb" }, isVid ? videoThumb(fileUrl(md.file_relpath), md.file_relpath.split("/").pop()) : h("img", { src: thumbUrl(md.file_relpath), alt: "Cached media for this message", loading: "lazy" }),
+        g.append(h("div", { class: "mthumb", style: mediaShape(m, md) }, isVid ? videoThumb(fileUrl(md.file_relpath), md.file_relpath.split("/").pop()) : h("img", { src: thumbUrl(md.file_relpath), alt: "Cached media for this message", loading: "lazy" }),
           h("span", { class: "badge" }, icon(isVid ? "video" : "image"), "on device")));
       }
       b.append(g);
     }
     const srv = m.media.filter(md => !md.file_relpath && md.remote && md.remote.status === "recovered");
-    if (srv.length) b.append(h("div", { class: "medias" }, srv.map(md => serverThumb(md.remote))));
+    if (srv.length) b.append(h("div", { class: "medias" }, srv.map(md => serverThumb(md.remote, null, mediaShape(m, md)))));
     const gone = m.media.filter(md => !md.file_relpath && md.remote && md.remote.status === "not on server").length;
     const miss = m.media.length - cached.length - srv.length - gone;
     if (gone) b.append(h("div", { class: "nocache" }, `${gone === 1 ? "Media" : gone + " media items"} not on the device and no longer on Snapchat's servers`));
@@ -785,9 +1033,9 @@ function messageEl(m, isGroup, owner) {
         `${miss === 1 ? mtypeLabel(one && one.media_type) : miss + " media items"} not cached on device`)); }
   }
   if ((m.parts_elsewhere || []).length) {
-    const tiles = m.parts_elsewhere.flatMap(pe => pe.media.map(md => h("div", { class: "mthumb elsewhere" },
+    const tiles = m.parts_elsewhere.flatMap(pe => pe.media.map(md => h("div", { class: "mthumb elsewhere", style: mediaShape(m, md) },
       md.file_relpath ? (md.file_type === "mp4" ? videoThumb(fileUrl(md.file_relpath), md.file_relpath.split("/").pop()) : h("img", { src: thumbUrl(md.file_relpath), alt: "", loading: "lazy" }))
-        : (md.remote && md.remote.status === "recovered" ? serverThumb(md.remote) : h("div", { class: "nofile" }, icon("video"), "not on the device")),
+        : (md.remote && md.remote.status === "recovered" ? serverThumb(md.remote, null, mediaShape(m, md)) : h("div", { class: "nofile" }, icon("video"), "not on the device")),
       h("span", { class: "badge" }, `part ${pe.bundle_index + 1} · from another chat`))));
     b.append(h("div", { class: "elsewhere-note" }, `Part ${m.parts_elsewhere.map(pe => pe.bundle_index + 1).join(", ")} of this recording has no record in this chat. It is the same recording sent at the same moment to ${fmtN(Math.max(...m.parts_elsewhere.map(pe => pe.conversations)))} other chats, shown here from one of those records.`),
       h("div", { class: "medias" }, tiles));
@@ -820,7 +1068,7 @@ function messageEl(m, isGroup, owner) {
 }
 
 async function openMessage(id, drawer, root) {
-  drawer.replaceChildren(h("div", { class: "dh" }, h("h3", { tabindex: -1 }, "Forensic record"), h("button", { class: "iconbtn", "aria-label": "Close", onclick: () => { CHAT.msg = null; drawer.remove(); root.classList.remove("with-drawer"); document.querySelectorAll("[aria-selected='true']").forEach(x => x.setAttribute("aria-selected", "false")); } }, icon("x"))),
+  drawer.replaceChildren(h("div", { class: "dh" }, h("h3", { tabindex: -1 }, "Forensic record"), h("button", { class: "iconbtn", "aria-label": "Close", onclick: () => { CHAT.msg = CHAT.onscreen = null; drawer.remove(); root.classList.remove("with-drawer"); document.querySelectorAll(".msgs [aria-selected='true']").forEach(x => x.setAttribute("aria-selected", "false")); } }, icon("x"))),
     h("section", null, h("div", { class: "skel" }), h("div", { class: "skel" })));
   let m;
   try { m = await api("/api/message", { id }); } catch (e) { drawer.append(h("div", { class: "err" }, e.message)); return; }
@@ -838,13 +1086,13 @@ async function openMessage(id, drawer, root) {
     h("div", { class: "rs-from" }, m.sender_id ? h("a", { href: "#/person/" + m.sender_id }, m.sender.name) : m.sender.name, m.sender.username ? h("span", { class: "faint" }, ` @${m.sender.username}`) : null),
     gist ? h("div", { class: "rs-text" }, gist.length > 280 ? gist.slice(0, 280) + "…" : gist) : null,
     h("dl", { class: "kv" },
-      h("dt", null, "Sent"), h("dd", null, fmtTs(m.created_ts)),
-      h("dt", null, "Opened"), h("dd", null, m.read_ts ? fmtTs(m.read_ts) : h("span", { class: "faint" }, "no read time stored")),
+      h("dt", null, "Sent"), h("dd", null, fmtTs(m.created_ts), epochNote(m.created_ts)),
+      h("dt", null, "Opened"), h("dd", null, m.read_ts ? [fmtTs(m.read_ts), epochNote(m.read_ts)] : h("span", { class: "faint" }, "no read time stored")),
       (m.saved_by || []).length ? [h("dt", null, "Saved by"), h("dd", null, users(m.saved_by))] : null,
       replayed.length ? [h("dt", null, "Replayed by"), h("dd", null, users(replayed))] : null,
       mediaKindNote(m) ? [h("dt", null, "Media"), h("dd", null, mediaKindNote(m), d.video_ms ? ` · ${(d.video_ms / 1000).toFixed(1)} s` : "", " ",
         basis((m.media || []).some(x => x.media_type === "video_no_sound") ? "DATA" : "APK"))] : null,
-      m.captured_ts ? [h("dt", null, "Captured"), h("dd", null, fmtTs(m.captured_ts), " ", basis("DATA"))] : null)));
+      m.captured_ts ? [h("dt", null, "Captured"), h("dd", null, fmtTs(m.captured_ts), " ", basis("DATA"), epochNote(m.captured_ts))] : null)));
   if ((m.memories || []).length) {
     const mm = m.memories;
     els.push(sec("Saved to Memories as well",
@@ -852,8 +1100,8 @@ async function openMessage(id, drawer, root) {
         ? "A Memory was captured at the same moment as this snap, to the millisecond, so it is the same capture, also kept in Memories."
         : `${fmtN(mm.length)} Memories were captured at the same moment as this snap, to the millisecond: one recording kept in parts. The part with the same length as this snap is listed first.`, " ", basis("DATA")),
       mm.map(x => h("dl", { class: "kv memlink" },
-        h("dt", null, "Captured"), h("dd", null, fmtTs(+x.captured_ts), x.time_zone ? h("span", { class: "faint" }, " · " + x.time_zone) : null),
-        x.saved_ts && Math.abs(+x.saved_ts - +x.captured_ts) > 60000 ? [h("dt", null, "Saved to Memories"), h("dd", null, fmtTs(+x.saved_ts))] : null,
+        h("dt", null, "Captured"), h("dd", null, fmtTs(+x.captured_ts), x.time_zone ? h("span", { class: "faint" }, " · " + x.time_zone) : null, epochNote(+x.captured_ts)),
+        x.saved_ts && Math.abs(+x.saved_ts - +x.captured_ts) > 60000 ? [h("dt", null, "Saved to Memories"), h("dd", null, fmtTs(+x.saved_ts), epochNote(+x.saved_ts))] : null,
         +x.duration > 0 && +x.media_type !== 0 ? [h("dt", null, "Length"), h("dd", null, (+x.duration).toFixed(1) + " s", x.same_length ? h("span", { class: "chip ok", style: "margin-left:6px" }, "same as this snap") : null)] : null,
         x.latitude ? [h("dt", null, "Location"), h("dd", null, x.place ? [x.place, " ", basis("INFER")] : null,
           h("div", { class: "mono faint", style: "font-size:11.5px" }, `${(+x.latitude).toFixed(4)}, ${(+x.longitude).toFixed(4)}`))] : null,
@@ -864,8 +1112,8 @@ async function openMessage(id, drawer, root) {
     h("dt", null, "Type"), h("dd", null, kindLabel(m.kind), " · content_type ", h("span", { class: "mono" }, m.content_type), " ", h("span", { class: "mono" }, m.type_code), " ", basis(d.content_type_basis)),
     d.content_type_note ? [h("dt", null, "Why"), h("dd", { class: "faint" }, d.content_type_note)] : null,
     h("dt", null, "Sender"), h("dd", null, m.sender_id ? h("a", { href: "#/person/" + m.sender_id }, m.sender.name) : m.sender.name, m.sender.username ? ` (@${m.sender.username})` : "", h("div", { class: "mono faint" }, m.sender_id || "")),
-    h("dt", null, "Created"), h("dd", null, fmtTs(m.created_ts), h("div", { class: "mono faint" }, m.created_ts + " ms · " + isoTs(m.created_ts))),
-    h("dt", null, "First read"), h("dd", null, m.read_ts ? fmtTs(m.read_ts) : "—", h("div", { class: "faint", style: "font-size:11.5px" }, "read_timestamp: first read by any participant")),
+    h("dt", null, "Created"), h("dd", null, fmtTs(m.created_ts), epochNote(m.created_ts)),
+    h("dt", null, "First read"), h("dd", null, m.read_ts ? [fmtTs(m.read_ts), epochNote(m.read_ts)] : "—", h("div", { class: "faint", style: "font-size:11.5px" }, "read_timestamp: first read by any participant")),
     h("dt", null, "State"), h("dd", null, m.state || "—", m.release_policy ? " · release " + m.release_policy : ""),
     m.encryption ? [h("dt", null, "E2E envelope"), h("dd", null, h("span", { class: "mono" }, m.encryption), h("div", { class: "faint", style: "font-size:11.5px" }, "Content is stored decrypted; envelope kept for reference."))] : null,
     m.text ? [h("dt", null, "Text"), h("dd", null, m.text)] : (m.summary ? [h("dt", null, "Summary"), h("dd", null, m.summary)] : null))));
@@ -924,7 +1172,7 @@ async function openMessage(id, drawer, root) {
     ...(m.other_lists ? Object.entries(m.other_lists).map(([k, v]) => [h("dt", null, k === "replayed_by" ? "Replayed by" : k), h("dd", null, users(v), " ", basis("INFER"), " ", provBtn(m.source),
       h("div", { class: "faint", style: "font-size:11.5px" }, k === "replayed_by" ? "message record, field 6.18 (user and replay count)" : "message record, metadata list"))]) : [])),
     h("p", { class: "faint", style: "font-size:11.5px;margin:10px 0 0" }, "These lists come from the message itself, not from a separate log. Each entry is a user ID with no time attached: the record says who saved or saw the message, not when. ",
-      "The three field numbers were checked against the database's own columns on every live message of the reference dataset.")));
+      "Trace opens the message row itself, so the field can be read there.")));
   if (m.reactions && m.reactions.length) els.push(sec(`Reactions (${m.reactions.length})`, reactionTable(m.reactions, m.source)));
   if (d.share) els.push(sec(d.share.type === "story_reply" ? "Story reply" : "What was shared", shareFacts(d.share, m.source)));
   if ((d.links || []).length) els.push(sec("Links", linkRow(d.links, true)));
@@ -954,7 +1202,7 @@ async function openMessage(id, drawer, root) {
     els.push(sec("Media " + (md.idx + 1), h("dl", { class: "kv" },
       h("dt", null, "Media ID"), h("dd", { class: "mono" }, md.media_id || "—"),
       md.url ? [h("dt", null, "CDN URL"), h("dd", { class: "mono", style: "font-size:11px" }, md.url)] : null,
-      md.width ? [h("dt", null, "Dimensions"), h("dd", null, md.width + " × " + md.height)] : null,
+      md.width ? [h("dt", null, "Size in the message"), h("dd", null, md.width + " × " + md.height, sizeNote(m, md))] : null,
       md.key_b64 ? [h("dt", null, "AES key"), h("dd", null, h("span", { class: "mono secret", title: "Click to reveal", onclick: e => e.currentTarget.classList.toggle("shown") }, md.key_b64))] : null,
       md.iv_b64 ? [h("dt", null, "IV"), h("dd", null, h("span", { class: "mono secret", onclick: e => e.currentTarget.classList.toggle("shown") }, md.iv_b64))] : null,
       h("dt", null, "On device"), h("dd", null, md.file_relpath ? [h("a", { href: fileUrl(md.file_relpath), target: "_blank", rel: "noopener" }, md.file_relpath.split("/").pop()), " ", h("span", { class: "chip" }, md.file_type || ""),
@@ -1021,8 +1269,7 @@ function sheetLayer(title, top, ...kids) {
 // ------------------------------------------------------------------ media
 let MEDIA = { area: "", type: "", linked: "", q: "", context: "", from: "", to: "", appgfx: false };
 async function vMedia() {
-  const PAGE = 240;
-  const query = offset => ({ area: MEDIA.area, type: MEDIA.type, context: MEDIA.context, linked: MEDIA.linked, shared: MEDIA.shared || "", q: MEDIA.q || "", offset, limit: PAGE,
+  const query = offset => ({ area: MEDIA.area, type: MEDIA.type, context: MEDIA.context, linked: MEDIA.linked, shared: MEDIA.shared || "", q: MEDIA.q || "", offset, limit: portion(offset),
     hide_app: MEDIA.appgfx || MEDIA.area || MEDIA.context ? "" : "1",
     from: MEDIA.from ? dayStartMs(MEDIA.from) : "", to: MEDIA.to ? dayEndMs(MEDIA.to) : "" });
   const d = await api("/api/media", query(0));
@@ -1097,10 +1344,10 @@ function shareBox(query) {
 }
 
 // ------------------------------------------------------------------ memories / places (artifact-backed)
-let MEM = { meo: false, loc: false, sent: false, q: "", cc: "", from: null, to: null, shown: 200, focus: null };
+let MEM = { meo: false, loc: false, sent: false, q: "", cc: "", from: "", to: "", focus: null };      // from, to: days, as in the date filter
 function fmtInZone(ms, tz) {           // the time where the Memory was made, in the zone the app stored with it
   if (!ms || !tz) return null;
-  try { return new Intl.DateTimeFormat("en-GB", { timeZone: tz, day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" }).format(new Date(ms)); }
+  try { return dateFmt("zoned", tz).format(new Date(ms)); }
   catch { return null; }
 }
 function sentChip(sent) {
@@ -1122,9 +1369,9 @@ async function vMemories() {
   if (!cat.items.find(a => a.name === "memories")) return page(head("Memories", "Snaps the owner saved to Memories."), h("div", { class: "empty-state" }, h("h3", null, "No memories in this case"), "memories.db was not present or could not be parsed. See Evidence & integrity for the parser log."));
   const d = await api("/api/memories");
   const q = MEM.q.trim().toLowerCase();
-  const day = 86400000;
+  const from = MEM.from ? dayStartMs(MEM.from) : null, to = MEM.to ? dayEndMs(MEM.to) : null;
   const keep = r => (!MEM.focus || r.snap_id === MEM.focus) && (!MEM.meo || r.my_eyes_only) && (!MEM.loc || r.place) && (!MEM.sent || r.sent.length)
-    && (!MEM.cc || (r.place && r.place.cc === MEM.cc)) && (!MEM.from || r.captured_ts >= MEM.from) && (!MEM.to || r.captured_ts < MEM.to + day)
+    && (!MEM.cc || (r.place && r.place.cc === MEM.cc)) && (from === null || r.captured_ts >= from) && (to === null || r.captured_ts <= to)
     && (!q || [r.place && r.place.label, r.time_zone, r.type, r.device && r.device.app, r.device && r.device.model,
       r.latitude != null ? `${r.latitude}, ${r.longitude}` : ""].some(v => String(v || "").toLowerCase().includes(q)));
   const rows = d.rows.filter(keep);
@@ -1142,16 +1389,16 @@ async function vMemories() {
         h("td", null, p.places.slice(0, 4).map(x => x.label.replace(/^near /, "")).join("; ")),
         h("td", { class: "faint" }, p.time_zones.join(", ")),
         h("td", { class: "num" }, fmtN(p.records)),
-        h("td", null, h("button", { class: "btn", onclick: () => { MEM.from = p.start - (p.start % day); MEM.to = p.end - (p.end % day); MEM.shown = 200; route(); } }, "Show these Memories")))))))) : null;
-  const toggle = (k, label, title) => toggleChip(label, MEM[k], v => { MEM[k] = v; MEM.shown = 200; route(); }, title);
-  const ccSel = h("select", { class: "field", "aria-label": "Country", onchange: e => { MEM.cc = e.target.value; MEM.shown = 200; route(); } },
+        h("td", null, h("button", { class: "btn", onclick: () => { MEM.from = msToDayKey(p.start); MEM.to = msToDayKey(p.end); route(); } }, "Show these Memories")))))))) : null;
+  const toggle = (k, label, title) => toggleChip(label, MEM[k], v => { MEM[k] = v; route(); }, title);
+  const ccSel = h("select", { class: "field", "aria-label": "Country", onchange: e => { MEM.cc = e.target.value; route(); } },
     h("option", { value: "" }, "All countries"), (d.countries || []).map(c => h("option", { value: c.cc, selected: MEM.cc === c.cc }, `${c.name} (${fmtN(c.count)})`)));
   const filters = h("div", { class: "facets" },
-    searchBox(MEM.q, v => { MEM.q = v; MEM.shown = 200; route(); }, "Place, coordinates, time zone, app", 240), ccSel,
-    dateRange({ value: { from: MEM.from, to: MEM.to }, onchange: v => { MEM.from = v.from; MEM.to = v.to; MEM.shown = 200; route(); } }),
+    searchBox(MEM.q, v => { MEM.q = v; route(); }, "Place, coordinates, time zone, app", 240), ccSel,
+    dateRange({ value: { from: MEM.from, to: MEM.to }, onchange: v => { MEM.from = v.from; MEM.to = v.to; route(); } }),
     toggle("sent", "Also sent as a snap", "Memories whose capture was also sent in a chat"), toggle("loc", "With a place"), toggle("meo", "My Eyes Only"),
     MEM.focus ? h("button", { class: "chip accent", onclick: () => { MEM.focus = null; route(); } }, "One Memory shown · show all ", icon("x")) : null,
-    clearFilters(!!(MEM.q || MEM.cc || MEM.from || MEM.to || MEM.sent || MEM.loc || MEM.meo), () => { Object.assign(MEM, { q: "", cc: "", from: null, to: null, sent: false, loc: false, meo: false, focus: null, shown: 200 }); route(); }),
+    clearFilters(!!(MEM.q || MEM.cc || MEM.from || MEM.to || MEM.sent || MEM.loc || MEM.meo), () => { Object.assign(MEM, { q: "", cc: "", from: "", to: "", sent: false, loc: false, meo: false, focus: null }); route(); }),
     h("span", { class: "faint", style: "margin-left:auto" }, `${fmtN(rows.length)} of ${fmtN(d.total)}`),
     h("a", { class: "btn", href: "#/artifacts/memories" }, icon("stack"), "Open as table"));
   const tr = r => {
@@ -1176,21 +1423,20 @@ async function vMemories() {
   };
   const table = h("div", { class: "tablewrap" }, h("table", { class: "t" },
     h("thead", null, h("tr", null, h("th", null, "Captured"), h("th", null, "Type"), h("th", { class: "num" }, "Length"), h("th", null, "Place"), h("th", null, "Sent"), h("th", null, "App"), h("th", null, ""))),
-    h("tbody", null, rows.length ? rows.slice(0, MEM.shown).map(tr) : h("tr", null, h("td", { colspan: 7, class: "faint", style: "padding:18px" }, "No Memory matches these filters.")))));
-  const more = rows.length > MEM.shown ? h("button", { class: "btn", style: "margin:10px 0", onclick: () => { MEM.shown += 400; route(); } }, `Show ${fmtN(Math.min(400, rows.length - MEM.shown))} more`) : null;
+    rows.length ? bodyOf(rows, tr, "Memories") : h("tbody", null, h("tr", null, h("td", { colspan: 7, class: "faint", style: "padding:18px" }, "No Memory matches these filters.")))));
   const files = await api("/api/media", { area: "Memories", limit: 120 });
   const grid = h("div", { class: "grid" }, files.items.filter(it => ["jpeg", "png", "webp", "mp4"].includes(it.type)).map(it => h("div", { class: "tile", role: "button", tabindex: 0, onclick: () => mediaSheet(it) },
     h("div", { class: "im" }, it.type !== "mp4" ? h("img", { src: thumbUrl(it.relpath), loading: "lazy", alt: "" }) : videoPoster(fileUrl(it.relpath))),
     h("div", { class: "cap" }, h("div", { style: "font-weight:600" }, it.relpath.split("/")[2].replace("memories_", "")), h("div", { class: "faint" }, it.type + " · " + fmtBytes(it.size))))));
   return page(head("Memories", `${fmtN(d.total)} saved snaps · ${fmtN(locN)} with a place · ${fmtN(d.sent_count)} also sent as snaps · ${fmtN(meoN)} in My Eyes Only.`),
-    awayBox, filters, table, more,
+    awayBox, filters, table,
     h("h2", null, "Memories media on the device"),
     grid.children.length
       ? h("p", { class: "note" }, "Locally cached memories photos, videos, thumbnails and overlays. Snapchat names these files with an internal id that this version of the tool cannot yet tie to an individual memory record, so they are shown separately rather than guessed.")
       : h("p", { class: "faint" }, "No Memories photos or videos are cached on this device; Snapchat keeps Memories on its servers and caches only what was opened recently."),
     grid.children.length ? grid : null);
 }
-let PLC = { kind: "", open: new Set(), shown: 200 };
+let PLC = { kind: "", open: new Set() };
 function mapSharingBox(ms) {
   if (!ms || !ms.versions || !ms.versions.length) return null;
   const cur = ms.current;
@@ -1265,43 +1511,43 @@ async function vMap() {
     { label: "KML for Google Earth or Google Maps", sub: "every place and point, with times and sources", onclick: () => save("kml") },
     { label: "GeoJSON", sub: "for QGIS and other mapping tools", onclick: () => save("geojson") },
     { label: "CSV", sub: "one row per point", onclick: () => save("csv") }], "Export the places to open them on a map");
-  const kindSel = h("select", { class: "field", "aria-label": "Show places with this kind of point", onchange: e => { PLC.kind = e.target.value; PLC.shown = 200; draw(); } },
+  const kindSel = h("select", { class: "field", "aria-label": "Show places with this kind of point", onchange: e => { PLC.kind = e.target.value; draw(); } },
     h("option", { value: "" }, `All kinds (${fmtN(d.total)})`), d.kinds.map(k => h("option", { value: k.kind, selected: PLC.kind === k.kind }, `${k.kind} (${fmtN(k.n)})`)));
   const named = d.places.filter(p => p.name).length;
   const facts = h("p", { style: "margin:0 0 12px;font-size:14px" }, h("b", null, fmtN(d.total)), " coordinates in ", h("b", null, fmtN(d.places.length)), " places",
     named ? [" · ", h("b", null, fmtN(named)), " named"] : "");
   const coord = p => h("span", { class: "nowrap" }, h("span", { class: "mono" }, `${(+p.lat).toFixed(5)}, ${(+p.lon).toFixed(5)}`), " ",
     h("button", { class: "iconbtn", title: "Copy the coordinates", "aria-label": "Copy the coordinates", onclick: e => { e.stopPropagation(); copyText(`${(+p.lat).toFixed(6)}, ${(+p.lon).toFixed(6)}`, "Coordinates copied"); } }, icon("copy")));
-  const tb = h("tbody"), more = h("div");
-  const draw = () => {
-    const list = d.places.filter(pl => !PLC.kind || pl.kinds[PLC.kind]);
-    const rows = [];
-    for (const pl of list.slice(0, PLC.shown)) {
-      const open = PLC.open.has(pl.id);
-      rows.push(h("tr", { class: "clickable" + (open ? " sel" : ""), tabindex: 0, "aria-expanded": String(open), onclick: () => { open ? PLC.open.delete(pl.id) : PLC.open.add(pl.id); draw(); },
-          onkeydown: e => { if (e.key === "Enter") e.currentTarget.click(); } },
-        h("td", null, pl.name ? [h("b", null, pl.name), " ", h("span", { title: "Named from " + pl.name_from }, basis(pl.name_basis))]
-          : h("span", { class: "faint" }, `Place ${pl.id}`),
-          pl.area && !(pl.name || "").includes(pl.area) ? h("div", { class: "faint", style: "font-size:11.5px" }, "Snap Map area: " + pl.area) : null),
-        h("td", null, coord(pl)),
-        h("td", { class: "num" }, fmtN(pl.n)),
-        h("td", null, Object.entries(pl.kinds).sort((a, b) => b[1] - a[1]).map(([k, n]) => h("span", { class: "chip", style: "margin:1px 4px 1px 0" }, `${k} ${n}`))),
-        h("td", { class: "nowrap" }, pl.first_ts ? fmtTs(pl.first_ts) : "—"),
-        h("td", { class: "nowrap" }, pl.last_ts && pl.last_ts !== pl.first_ts ? fmtTs(pl.last_ts) : "")));
-      if (open) {
-        const pts = pl.point_ids.map(id => byId.get(id)).filter(Boolean).sort((a, b) => (b.ts || 0) - (a.ts || 0));
-        rows.push(h("tr", { class: "sub" }, h("td", { colspan: 6 }, h("table", { class: "t inner" },
-          h("colgroup", null, ["21%", "29%", "22%", "8%", "11%", "9%"].map(w => h("col", { style: "width:" + w }))),
-          h("thead", null, h("tr", null, ["Time", "What", "Coordinates", "Accuracy", "Confidence", ""].map(x => h("th", null, x)))),
-          h("tbody", null, pts.slice(0, 300).map(p => h("tr", null, h("td", null, p.ts ? fmtTs(p.ts) : "no time"),
-            h("td", null, p.kind, p.label ? h("div", { class: "faint", style: "font-size:11.5px" }, p.label) : null), h("td", null, coord(p)),
-            h("td", { class: "num" }, p.accuracy ? `${Math.round(p.accuracy)} m` : ""), h("td", null, p.confidence || ""), h("td", null, provBtn(p.source))))),
-          pts.length > 300 ? h("caption", { style: "caption-side:bottom" }, `${fmtN(pts.length - 300)} more points: export to see them all`) : null))));
-      }
-    }
-    tb.replaceChildren(...rows);
-    more.replaceChildren(list.length > PLC.shown ? h("button", { class: "btn", onclick: () => { PLC.shown += 300; draw(); } }, `Show more places (${fmtN(list.length - PLC.shown)} left)`) : "");
+  const tb = h("tbody", { "data-noun": "places" });
+  const placeRows = pl => {                             // a place, followed by its points while it is open
+    const open = PLC.open.has(pl.id);
+    const row = h("tr", { class: "clickable" + (open ? " sel" : ""), tabindex: 0, "aria-expanded": String(open),
+      onclick: () => {                                  // opens where it stands; the rest of the table stays as it is
+        open ? PLC.open.delete(pl.id) : PLC.open.add(pl.id);
+        const held = document.activeElement === row, fresh = placeRows(pl);
+        if (open) row.nextElementSibling.remove();
+        row.replaceWith(...fresh); if (held) fresh[0].focus({ preventScroll: true });
+      },
+      onkeydown: e => { if (e.key === "Enter") row.click(); } },
+      h("td", null, pl.name ? [h("b", null, pl.name), " ", h("span", { title: "Named from " + pl.name_from }, basis(pl.name_basis))]
+        : h("span", { class: "faint" }, `Place ${pl.id}`),
+        pl.area && !(pl.name || "").includes(pl.area) ? h("div", { class: "faint", style: "font-size:11.5px" }, "Snap Map area: " + pl.area) : null),
+      h("td", null, coord(pl)),
+      h("td", { class: "num" }, fmtN(pl.n)),
+      h("td", null, Object.entries(pl.kinds).sort((a, b) => b[1] - a[1]).map(([k, n]) => h("span", { class: "chip", style: "margin:1px 4px 1px 0" }, `${k} ${n}`))),
+      h("td", { class: "nowrap" }, pl.first_ts ? fmtTs(pl.first_ts) : "—"),
+      h("td", { class: "nowrap" }, pl.last_ts && pl.last_ts !== pl.first_ts ? fmtTs(pl.last_ts) : ""));
+    if (!open) return [row];
+    const pts = pl.point_ids.map(id => byId.get(id)).filter(Boolean).sort((a, b) => (b.ts || 0) - (a.ts || 0));
+    return [row, h("tr", { class: "sub" }, h("td", { colspan: 6 }, h("table", { class: "t inner" },
+      h("colgroup", null, ["21%", "29%", "22%", "8%", "11%", "9%"].map(w => h("col", { style: "width:" + w }))),
+      h("thead", null, h("tr", null, ["Time", "What", "Coordinates", "Accuracy", "Confidence", ""].map(x => h("th", null, x)))),
+      h("tbody", null, pts.slice(0, 300).map(p => h("tr", null, h("td", null, p.ts ? fmtTs(p.ts) : "no time"),
+        h("td", null, p.kind, p.label ? h("div", { class: "faint", style: "font-size:11.5px" }, p.label) : null), h("td", null, coord(p)),
+        h("td", { class: "num" }, p.accuracy ? `${Math.round(p.accuracy)} m` : ""), h("td", null, p.confidence || ""), h("td", null, provBtn(p.source))))),
+      pts.length > 300 ? h("caption", { style: "caption-side:bottom" }, `${fmtN(pts.length - 300)} more points: export to see them all`) : null)))];
   };
+  const draw = () => fillRows(tb, d.places.filter(pl => !PLC.kind || pl.kinds[PLC.kind]), placeRows);
   draw();
   const tog = d.together || [];
   const pointRow = p => h("tr", null, h("td", { class: "nowrap" }, fmtTs(p.ts)), h("td", null, p.kind), h("td", null, p.label || ""), h("td", null, coord(p)), h("td", null, provBtn(p.source, "Trace")));
@@ -1331,20 +1577,19 @@ async function vMap() {
     h("p", { class: "faint", style: "margin:0 0 8px;font-size:13px" }, "A venue filter or place sticker is stored with the snap. Snapchat offers a venue's label to people at the venue, so it places the sender there when they made the snap. A snap sent to several chats at once counts as one visit."),
     h("div", { class: "tablewrap", style: "max-height:420px" }, h("table", { class: "t" },
       h("thead", null, h("tr", null, h("th", null, "Venue"), h("th", null, "Who (visits)"), h("th", { class: "num" }, "Visits"), h("th", null, "First"), h("th", null, "Last"))),
-      h("tbody", null, venues.map(venueRow))))) : null;
+      bodyOf(venues, venueRow)))) : null;
   return page(head("Places", intro, kindSel, exportMenu), facts, mapSharingBox(ms), togBox, venueBox,
     h("div", { class: "tablewrap" }, h("table", { class: "t places" }, h("thead", null, h("tr", null, h("th", null, "Place"), h("th", null, "Coordinates"), h("th", { class: "num" }, "Points"),
-      h("th", null, "What was there"), h("th", null, "First seen"), h("th", null, "Last seen"))), tb)), more,
+      h("th", null, "What was there"), h("th", null, "First seen"), h("th", null, "Last seen"))), tb)),
     h("p", { class: "faint" }, "A place is a group of points close together; its coordinates are their average. Open a place for its points and where each comes from."));
 }
 
 // ------------------------------------------------------------------ timeline
 let TL = { kinds: "activity", future: false, from: null, to: null, q: "", recovered: false, fromKey: "", toKey: "" };
 async function vTimeline() {
-  const PAGE = 500;
   if (TL.from && !TL.fromKey) { TL.fromKey = msToDayKey(TL.from); TL.toKey = msToDayKey(TL.to || TL.from); }      // set by the Calendar page
   const lo = TL.fromKey ? dayStartMs(TL.fromKey) : "", hi = TL.toKey ? dayEndMs(TL.toKey) : "";
-  const query = before => ({ kinds: TL.kinds, limit: PAGE, future: TL.future ? "1" : "", from: lo, to: before || hi, q: TL.q, recovered: TL.recovered ? "1" : "" });
+  const query = before => ({ kinds: TL.kinds, limit: portion(before), future: TL.future ? "1" : "", from: lo, to: before || hi, q: TL.q, recovered: TL.recovered ? "1" : "" });
   const d = await api("/api/timeline", query(""));
   const sel = h("select", { class: "field", "aria-label": "Event category", onchange: e => { TL.kinds = e.target.value; route(); } }, h("option", { value: "activity", selected: TL.kinds === "activity" }, "Messages and activity"), h("option", { value: "", selected: TL.kinds === "" }, "All sources, with app internals"), h("option", { value: "message", selected: TL.kinds === "message" }, "Messages"),
     d.categories.map(c => h("option", { value: c.category, selected: TL.kinds === c.category }, `${c.category} (${fmtN(c.n)})`)));
@@ -1363,7 +1608,7 @@ async function vTimeline() {
     shown += items.length;
   };
   add(d.items);
-  const more = autoMore({ total: d.items.length < PAGE ? d.items.length : null, noun: "events", count: () => shown,
+  const more = autoMore({ total: d.items.length < portion(0) ? d.items.length : null, noun: "events", count: () => shown,
     load: async () => { if (oldest === null) return 0; const n = await api("/api/timeline", query(oldest - 1)); add(n.items); return n.items.length; } });
   const active = !!((TL.kinds && TL.kinds !== "activity") || TL.q || TL.recovered || TL.fromKey || TL.toKey || TL.future);
   return page(head("Timeline", "Messages and every other dated artifact on one axis, newest first."),
@@ -1384,13 +1629,13 @@ async function vRecovered() {
   const rowsBox = h("div");
   const loadRows = async (db, tbl, status, q = "") => {
     rowsBox.replaceChildren(h("div", { class: "skel" }), h("div", { class: "skel" }));
-    const x = await api("/api/recovered", { db, table: tbl, status, q, limit: 300 });
+    const x = await api("/api/recovered", { db, table: tbl, status, q, limit: portion(0) });
     const rowEl = r => h("tr", { class: "clickable", onclick: async () => { const y = await api("/api/recovered_row", { id: r.id }); sheet(`${r.tbl} · ${r.status}`, provLine(r.db + ":" + r.location), kvTable(y.data)); } },
       h("td", { title: r.origin }, originLabel(r.origin)), h("td", { title: CONF_HELP[r.confidence] || "" }, r.confidence, h("div", { class: "faint", style: "font-size:11.5px" }, confWhy(r))),
       h("td", { class: "mono faint" }, r.location), h("td", { class: "wrap" }, r.preview));
     const rows = x.rows.slice();
     const tb = h("tbody", null, rows.map(rowEl));
-    const more = autoMore({ total: x.total, noun: "records", count: () => rows.length, load: async () => { const n = await api("/api/recovered", { db, table: tbl, status, q, limit: 300, offset: rows.length }); rows.push(...n.rows); tb.append(...n.rows.map(rowEl)); return n.rows.length; } });
+    const more = autoMore({ total: x.total, noun: "records", count: () => rows.length, load: async () => { const n = await api("/api/recovered", { db, table: tbl, status, q, limit: portion(1), offset: rows.length }); rows.push(...n.rows); tb.append(...n.rows.map(rowEl)); return n.rows.length; } });
     rowsBox.replaceChildren(h("h2", null, `${tbl} · ${status}`, h("span", { class: "mono faint", style: "font-weight:400;margin-left:8px;font-size:12px" }, db)),
       h("div", { class: "facets" }, searchBox(q, v => loadRows(db, tbl, status, v), "Find in these records", 240), h("span", { class: "fcount" }, `${fmtN(x.total)} records`)),
       ...(rows.length ? [h("div", { class: "tablewrap", style: "max-height:none" }, h("table", { class: "t" }, h("thead", null, h("tr", null, h("th", null, "Origin"), h("th", null, "Confidence"), h("th", null, "Location in file"), h("th", null, "Preview"))), tb)), more]
@@ -1428,7 +1673,7 @@ async function vArtifacts(args) {
   return h("div", { class: "split" }, list, main);
 }
 async function artifactTable(main, name, st = { offset: 0, q: "", sort: "", dir: "desc" }) {
-  const d = await api("/api/artifact", { name, offset: st.offset, q: st.q, sort: st.sort, dir: st.dir, limit: 200 });
+  const d = await api("/api/artifact", { name, offset: st.offset, q: st.q, sort: st.sort, dir: st.dir, limit: portion(0) });
   const c = d.catalog;
   const input = h("input", { class: "field", type: "search", placeholder: "Search this table", value: st.q, "aria-label": "Search table", onkeydown: e => { if (e.key === "Enter") { st.q = e.target.value; st.offset = 0; artifactTable(main, name, st); } } });
   const tsCols = d.columns.filter(k => /(_ts|timestamp|time|_ms|Ts|Time|date)$/i.test(k));
@@ -1455,6 +1700,26 @@ function exportCsv(cols, rows, name) {
 }
 
 // ------------------------------------------------------------------ evidence
+// Snapchat's own columns beside its encoded blocks answer the questions the tool answers by decoding: how often do they agree?
+function decodingBox(groups) {
+  if (!groups.length) return h("p", { class: "faint" }, "This case was processed by a version that did not make this comparison yet. Importing the same evidence into this case again fills it in.");
+  const checks = groups.flatMap(g => g.checks.map(c => ({ ...c, group: g })));
+  const sum = k => checks.reduce((a, c) => a + c[k], 0), differ = sum("differ");
+  const rows = c => sheet("Records that differ", h("p", { class: "faint" }, `${c.what}: SnapInsight's reading (field ${c.field}) and Snapchat's column ${c.column} are not the same here.`,
+    c.differ > c.rows.length ? ` The first ${fmtN(c.rows.length)} of ${fmtN(c.differ)}:` : ""),
+    h("table", { class: "t" }, h("tbody", null, c.rows.map(r => h("tr", null, h("td", { class: "mono wrap" }, r), h("td", null, provBtn(r)))))));
+  return h("div", null,
+    h("p", { style: "margin:0 0 10px;max-width:86ch" }, "Snapchat keeps each message as one encoded block and, next to it, columns its own code filled from that block. SnapInsight decodes the block itself and compares its reading with Snapchat's, record by record, on the evidence of this case. ",
+      differ ? h("span", { class: "chip warn" }, icon("alert"), `${fmtN(differ)} of ${fmtN(sum("agree") + differ)} comparisons differ`) : h("span", { class: "chip ok" }, icon("check"), `${fmtN(sum("agree"))} comparisons, all agree`)),
+    h("div", { class: "tablewrap" }, h("table", { class: "t" },
+      h("thead", null, h("tr", null, h("th", null, "Question"), h("th", null, "Snapchat's own record of it"), h("th", { class: "num" }, "Compared"), h("th", { class: "num" }, "Agree"), h("th", { class: "num" }, "Differ"))),
+      h("tbody", null, checks.map(c => h("tr", null,
+        h("td", null, c.what, h("div", { class: "faint", style: "font-size:11.5px" }, c.group.title)),
+        h("td", { class: "wrap" }, h("span", { class: "mono" }, c.column), c.meaning ? h("div", { class: "faint", style: "font-size:11.5px" }, c.meaning) : null),
+        h("td", { class: "num" }, fmtN(c.agree + c.differ), c.only_column ? h("div", { class: "faint", style: "font-size:11.5px", title: "The encoded block holds no value for these; the tool shows the column's" }, `${fmtN(c.only_column)} only in the column`) : null),
+        h("td", { class: "num" }, fmtN(c.agree)),
+        h("td", { class: "num" }, c.differ ? h("button", { class: "btn sm", onclick: () => rows(c) }, `${fmtN(c.differ)} · show`) : "0")))))));
+}
 async function vEvidence() {
   const d = await api("/api/evidence");
   const cust = h("div", { class: "tablewrap" }, h("table", { class: "t" }, h("thead", null, h("tr", null, h("th", null, "#"), h("th", null, "Time (UTC)"), h("th", null, "Action"), h("th", null, "Detail"), h("th", null, "Chain"))),
@@ -1464,7 +1729,7 @@ async function vEvidence() {
   const filesBox = h("div");
   const loadFiles = h("button", { class: "btn", onclick: async () => {
     loadFiles.disabled = true; const f = await api("/api/evidence", { files: "1" }); let q = "";
-    const tb = h("tbody"); const draw = () => tb.replaceChildren(...f.files.filter(x => !q || x.relpath.toLowerCase().includes(q)).slice(0, 2000).map(x => h("tr", null, h("td", { class: "mono wrap" }, x.relpath), h("td", null, x.magic), h("td", { class: "num" }, fmtBytes(x.size)), h("td", { class: "mono faint" }, x.sha256))));
+    const tb = h("tbody"); const draw = () => fillRows(tb, f.files.filter(x => !q || x.relpath.toLowerCase().includes(q)), x => h("tr", null, h("td", { class: "mono wrap" }, x.relpath), h("td", null, x.magic), h("td", { class: "num" }, fmtBytes(x.size)), h("td", { class: "mono faint" }, x.sha256)));
     draw();
     filesBox.replaceChildren(h("input", { class: "field", type: "search", placeholder: "Filter paths", "aria-label": "Filter evidence files", style: "margin-bottom:10px;width:360px", oninput: e => { q = e.target.value.toLowerCase(); draw(); } }),
       h("div", { class: "tablewrap", style: "max-height:520px" }, h("table", { class: "t" }, h("thead", null, h("tr", null, h("th", null, "Path"), h("th", null, "Detected type"), h("th", { class: "num" }, "Size"), h("th", null, "SHA-256"))), tb)));
@@ -1487,6 +1752,7 @@ async function vEvidence() {
         h("dt", null, "Last processed"), h("dd", null, fmtTs(Date.parse(d.history.last_processed_utc)), d.history.last_processed_version ? " · SnapInsight " + d.history.last_processed_version : "",
           d.history.runs > 1 ? h("span", { class: "faint" }, ` · ${fmtN(d.history.runs)} runs`) : null)] : null))),
       h("div", null, h("h3", null, "Coverage by category"), cov)),
+    h("h2", null, "Decoding checked against Snapchat"), decodingBox(d.decoding || []),
     h("h2", null, "Chain of custody"), cust,
     h("h2", null, "Parser log"), h("div", { class: "hex", style: "max-height:300px" }, (d.log || []).join("\n")),
     h("h2", null, "Hashed files"), filesBox.childNodes.length ? filesBox : [loadFiles, filesBox]);
@@ -1542,6 +1808,7 @@ function verifyBlock(r) {
 // ------------------------------------------------------------------ shared: keyboard operation of lists
 const ACT = "tr.clickable, .tile, .tl .it, .bubble, .sysline, .conv, th.sortable, .secret, .trow, .member";
 const LISTS_SEL = ".items, .msgs, tbody, .tl, .grid, .toplist, .members";
+const STOPS = new WeakMap();             // each list and the one row in it that Tab reaches
 function initKeys() {
   document.addEventListener("keydown", e => {
     const t = e.target;
@@ -1557,15 +1824,19 @@ function initKeys() {
     const t = e.target; if (!(t instanceof Element) || !t.matches(ACT)) return;
     const box = t.closest(LISTS_SEL); if (!box) return;
     box.querySelectorAll('[tabindex="0"]').forEach(x => { if (x !== t && x.matches(ACT)) x.tabIndex = -1; });
-    t.tabIndex = 0;
+    STOPS.set(box, t); t.tabIndex = 0;
   });
-  let pending = false;
-  const fix = () => { pending = false; document.querySelectorAll(LISTS_SEL).forEach(box => {
-    const all = box.querySelectorAll(ACT); if (!all.length) return;
-    let has = false; all.forEach(x => { if (x.closest(LISTS_SEL) !== box) return; if (x.getAttribute("tabindex") === "0" && !has) has = true; else x.tabIndex = -1; });
-    if (!has) { const first = box.querySelector('[aria-selected="true"]') || [...all].find(x => x.closest(LISTS_SEL) === box); if (first) first.tabIndex = 0; }
-  }); document.querySelectorAll("th.sortable, .secret").forEach(x => { if (!x.hasAttribute("tabindex")) x.tabIndex = 0; }); };
-  new MutationObserver(() => { if (!pending) { pending = true; requestAnimationFrame(fix); } }).observe(document.body, { childList: true, subtree: true });
+  let added = [];
+  const own = x => {
+    const box = x.closest(LISTS_SEL);
+    if (!box) { if (x.matches("th.sortable, .secret") && !x.hasAttribute("tabindex")) x.tabIndex = 0; return; }
+    const stop = STOPS.get(box), held = stop && stop.isConnected && stop.closest(LISTS_SEL) === box;
+    if (stop === x || !held || x.getAttribute("aria-selected") === "true") { if (held && stop !== x) stop.tabIndex = -1; STOPS.set(box, x); if (x.tabIndex !== 0) x.tabIndex = 0; }
+    else if (x.tabIndex !== -1) x.tabIndex = -1;
+  };
+  const tidy = () => { const now = added; added = []; for (const n of now) if (n.isConnected) { if (n.matches(ACT)) own(n); n.querySelectorAll(ACT).forEach(own); } };
+  new MutationObserver(ms => { const idle = !added.length; for (const m of ms) for (const n of m.addedNodes) if (n.nodeType === 1) added.push(n); if (idle && added.length) requestAnimationFrame(tidy); })
+    .observe(document.body, { childList: true, subtree: true });
 }
 
 // ------------------------------------------------------------------ shared: plain names and the glossary

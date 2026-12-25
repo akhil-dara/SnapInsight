@@ -1,6 +1,5 @@
-"""What the server's Last-Modified says about a message, measured on the reference dataset (1,343 messages):
-most uploads land seconds before the message's own time (median 12 s before, 90 % between 46 s before and 1 s
-after), and saved media on Snapchat's Google-hosted storage is rewritten about three months later."""
+"""What the server's Last-Modified says about a message.  Most uploads land seconds before the message's own time, and
+saved media on Snapchat's Google-hosted storage is rewritten about three months later."""
 import os
 import sys
 import unittest

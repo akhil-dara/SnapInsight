@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from snapinsight import places  # noqa: E402
 
 KML = "{http://www.opengis.net/kml/2.2}"
-BASE = (17.4401, 78.3489)
+BASE = (38.7100, -9.1400)
 
 
 def pt(i, dlat=0.0, dlon=0.0, kind="memory", ts=1_765_000_000_000, place=None, source="databases/memories.db:memories_snap:1"):
@@ -37,16 +37,16 @@ class Clustering(unittest.TestCase):
 
 class Naming(unittest.TestCase):
     def test_a_place_named_by_the_phone_names_the_points_around_it(self):
-        pts = [pt(1), pt(2, 0.0003), pt(3, 0.0001, kind="place opened", place="Cafe Niloufer", source="files/mbgl-offline.db:resources:9")]
+        pts = [pt(1), pt(2, 0.0003), pt(3, 0.0001, kind="place opened", place="Riverside Cafe", source="files/mbgl-offline.db:resources:9")]
         got = places.cluster(pts, radius_m=200)[0]
-        self.assertEqual(got["name"], "Cafe Niloufer")
+        self.assertEqual(got["name"], "Riverside Cafe")
         self.assertEqual(got["name_basis"], "DATA")
         self.assertIn("Snap Map", got["name_from"])
 
     def test_an_area_name_from_the_map_is_marked_as_an_inference(self):
-        area = pt(9, 0.03, kind="map area viewed", place="Gachibowli", source="files/mbgl-offline.db:resources:2")
+        area = pt(9, 0.03, kind="map area viewed", place="Old Harbour", source="files/mbgl-offline.db:resources:2")
         got = [p for p in places.cluster([pt(1), area], radius_m=200) if 1 in p["point_ids"]][0]
-        self.assertEqual(got["name"], "near Gachibowli")
+        self.assertEqual(got["name"], "near Old Harbour")
         self.assertEqual(got["name_basis"], "INFER")
 
     def test_no_name_is_invented(self):
@@ -91,7 +91,7 @@ class PlacesApi(unittest.TestCase):
         path = os.path.join(tempfile.mkdtemp(), "case.snapinsight.db")
         c = Case(path)
         rows = [(1_765_000_000_000, BASE[0], BASE[1], None, "memory", "device owner (saved snap)", "Memories snap capture location", "high", "databases/memories.db:memories_snap:1", None),
-                (1_765_000_100_000, BASE[0] + 0.0002, BASE[1], None, "place opened", "place viewed", "place profile opened on Snap Map", "n/a", "files/mbgl-offline.db:resources:9", "Cafe Niloufer"),
+                (1_765_000_100_000, BASE[0] + 0.0002, BASE[1], None, "place opened", "place viewed", "place profile opened on Snap Map", "n/a", "files/mbgl-offline.db:resources:9", "Riverside Cafe"),
                 (1_765_000_200_000, BASE[0] + 0.05, BASE[1], 18.0, "received snap", "snap sender", "snap capture location", "high", "databases/arroyo.db:conversation_message:5", None)]
         c.db.executemany("insert into locations(ts,lat,lon,accuracy,kind,label,ref,confidence,source,place) values(?,?,?,?,?,?,?,?,?,?)", rows)
         c.commit()
@@ -99,7 +99,7 @@ class PlacesApi(unittest.TestCase):
         d = api.locations({})
         self.assertEqual(len(d["items"]), 3)
         self.assertEqual(len(d["places"]), 2)
-        self.assertEqual(d["places"][0]["name"], "Cafe Niloufer")
+        self.assertEqual(d["places"][0]["name"], "Riverside Cafe")
         k = api.locations_export({"fmt": "kml"})
         self.assertTrue(k["filename"].endswith(".kml"))
         ET.fromstring(k["text"])
@@ -143,7 +143,7 @@ class Together(unittest.TestCase):
         t = 1_765_000_000_000
         alone = [self.snap(1, self.A, t), self.snap(2, self.A, t + self.H)]
         self.assertEqual(places.together(alone, places.cluster(alone)), [])
-        viewed = [pt(1, ts=t), pt(2, ts=t + self.H, kind="map area viewed", place="Hyderabad")]
+        viewed = [pt(1, ts=t), pt(2, ts=t + self.H, kind="map area viewed", place="Northport")]
         self.assertEqual(places.together(viewed, places.cluster(viewed)), [], "viewing an area on the map is not being there")
 
 
@@ -180,28 +180,28 @@ class VenueLabels(unittest.TestCase):
 
     def test_each_labelled_snap_is_a_dated_visit_for_its_sender(self):
         t = 1_765_000_000_000
-        v = places.venue_visits([self.msg(1, self.A, t, "Saryu Ghat"), self.msg(2, self.OWNER, t + 1, "Hitex Exhibition Centre", "ref-2")], self.OWNER)
-        self.assertEqual([(x["who"], x["name"]) for x in v], [(self.A, "Saryu Ghat"), ("owner", "Hitex Exhibition Centre")])
+        v = places.venue_visits([self.msg(1, self.A, t, "Hill Vale"), self.msg(2, self.OWNER, t + 1, "City Exhibition Hall", "ref-2")], self.OWNER)
+        self.assertEqual([(x["who"], x["name"]) for x in v], [(self.A, "Hill Vale"), ("owner", "City Exhibition Hall")])
         self.assertEqual(v[0]["basis"], "DATA")
         self.assertEqual(v[0]["presence_basis"], "INFER")
 
     def test_same_venue_within_hours_is_together(self):
         t = 1_765_000_000_000
-        v = places.venue_visits([self.msg(1, self.A, t, "Wild Waters"), self.msg(2, self.B, t + 3_600_000, "Wild Waters"),
-                                 self.msg(3, self.B, t + 100 * 3_600_000, "Wild Waters")], self.OWNER)
+        v = places.venue_visits([self.msg(1, self.A, t, "Harbour Baths"), self.msg(2, self.B, t + 3_600_000, "Harbour Baths"),
+                                 self.msg(3, self.B, t + 100 * 3_600_000, "Harbour Baths")], self.OWNER)
         g = places.venue_together(v)
         self.assertEqual(len(g), 1)
         self.assertEqual(sorted(p["who"] for p in g[0]["people"]), sorted([self.A, self.B]))
-        self.assertEqual(g[0]["place"], "Wild Waters")
+        self.assertEqual(g[0]["place"], "Harbour Baths")
 
 
 class GazetteerNames(unittest.TestCase):
     def test_a_town_named_in_a_label_gives_an_approximate_position(self):
         from tests_support_gazetteer import small_gazetteer
         gz = small_gazetteer()
-        hit = gz.find_in_text("Vivanta Hyderabad, Begumpet")
-        self.assertEqual(hit["name"], "Hyderabad")
-        self.assertIsNone(gz.find_in_text("Saryu Ghat"))
+        hit = gz.find_in_text("Harbour Hotel Northport, Riverside")
+        self.assertEqual(hit["name"], "Northport")
+        self.assertIsNone(gz.find_in_text("Hill Vale"))
 
 
 class MorePositionSources(unittest.TestCase):
@@ -212,7 +212,7 @@ class MorePositionSources(unittest.TestCase):
         os.makedirs(os.path.join(root, "databases"))
         c = sqlite3.connect(os.path.join(root, "databases", "media_packages"))
         c.execute("create table media_package(_id integer primary key, session_id text, data blob, state text, created_timestamp integer, release_callsite text)")
-        pkg = {"media": {"capture_timestamp": 1765000000000, "capture_location": {"lat": 17.4267309, "lon": 78.373011, "altitude": 540.0,
+        pkg = {"media": {"capture_timestamp": 1765000000000, "capture_location": {"lat": 38.7120001, "lon": -9.1300002, "altitude": 540.0,
                                                                              "horizontal_accuracy": 12.0, "timestamp": 1764999990000}}}
         c.execute("insert into media_package values(1,'s',?,'DONE',1765000000500,'x')", (_json.dumps(pkg).encode(),))
         c.execute("insert into media_package values(2,'s2',?,'DONE',1765000000600,'x')", (_json.dumps({"media": {}}).encode(),))
@@ -220,7 +220,7 @@ class MorePositionSources(unittest.TestCase):
         got = sml.media_package_locations(root)
         self.assertEqual(len(got), 1)
         self.assertEqual(got[0]["state"], "current")
-        self.assertAlmostEqual(got[0]["lat"], 17.4267309)
+        self.assertAlmostEqual(got[0]["lat"], 38.7120001)
         self.assertEqual(got[0]["accuracy_m"], 12.0)
         self.assertIn("media_packages:media_package:1", got[0]["_source"])
         self.assertTrue(got[0]["timestamp"].startswith("2025-12-06"))
@@ -228,7 +228,7 @@ class MorePositionSources(unittest.TestCase):
     def test_one_snap_sent_to_many_chats_is_one_visit(self):
         t = 1_765_000_000_000
         rows = [{"id": i, "sender_id": "me", "created_ts": t + i, "conv_id": f"c{i}", "recovery_status": "live", "source": "s",
-                 "place_stickers": [{"name": "Wild Waters", "place_ref": "r1"}]} for i in range(20)]
+                 "place_stickers": [{"name": "Harbour Baths", "place_ref": "r1"}]} for i in range(20)]
         v = places.venue_visits(rows, "me")
         self.assertEqual(len(v), 1)
         self.assertEqual(v[0]["sent_to"], 20)
@@ -242,7 +242,7 @@ class MorePositionSources(unittest.TestCase):
         src = os.path.join(work, "media_packages")
         c = sqlite3.connect(src)
         c.execute("create table media_package(_id integer primary key, session_id text, data blob, state text, created_timestamp integer, release_callsite text)")
-        pkg = {"media": {"capture_location": {"lat": 17.43, "lon": 78.37, "horizontal_accuracy": 64.0, "timestamp": 1764999990000.0}}}
+        pkg = {"media": {"capture_location": {"lat": 38.72, "lon": -9.15, "horizontal_accuracy": 64.0, "timestamp": 1764999990000.0}}}
         c.execute("insert into media_package values(1,'s',?,'DONE',1765000000500,'x')", (_json.dumps(pkg).encode(),))
         c.commit()
         c.execute("pragma journal_mode=wal")
@@ -255,5 +255,5 @@ class MorePositionSources(unittest.TestCase):
         got = sml.media_package_locations(root)
         self.assertEqual(len(got), 1)
         self.assertIn("earlier version", got[0]["state"])
-        self.assertAlmostEqual(got[0]["lat"], 17.43)
+        self.assertAlmostEqual(got[0]["lat"], 38.72)
 

@@ -4,9 +4,10 @@ Every label carries *how we know it*, because Snapchat ships no schema and the
 public tools disagree.  Basis codes used throughout the tool and its reports:
 
   APK   - read from the decompiled app (djinni-generated, unobfuscated class)
-  DATA  - proven by correlation over the evidence (e.g. 8,265/8,265 rows agree
-          with a column the schema documents), or unambiguous payload content
-  PRIOR - published by earlier research/tools, not independently proven here
+  DATA  - established by comparison: the value agrees with an independent record
+          of the same fact (e.g. a column the schema documents; every case makes
+          that comparison again, see crosscheck.py), or unambiguous content
+  PRIOR - published by earlier research, not established independently
   INFER - our best interpretation; shown to the analyst as such
 """
 
@@ -18,25 +19,25 @@ APK_MSG = "com/snapchat/client/messaging"
 # and stops at 31, while the data contains 35).  Each type writes a distinct
 # payload slot inside field 4.4, which is what we use to prove the label.
 CONTENT_TYPES = {
-    0: ("SNAP", "Snap", "DATA", "payload 4.4.11 (snap) on 7,360/7,361 rows; media keys + CDN media id"),
-    1: ("CHAT", "Chat", "DATA", "payload 4.4.2.1 = UTF-8 text on 700/700 rows"),
+    0: ("SNAP", "Snap", "DATA", "payload 4.4.11 (snap); media keys + CDN media id"),
+    1: ("CHAT", "Chat", "DATA", "payload 4.4.2.1 = UTF-8 text"),
     2: ("EXTERNAL_MEDIA", "Media", "DATA", "payload 4.4.3 (camera-roll/external media list) or 4.4.7"),
     3: ("SHARE", "Share", "DATA", "payload 4.4.5 (shared story / profile / link)"),
-    4: ("NOTE", "Voice note", "PRIOR", "payload 4.4.6; label from published research + enum order; not present in this evidence"),
+    4: ("NOTE", "Voice note", "PRIOR", "payload 4.4.6; label from published research + enum order; no example examined"),
     5: ("STICKER", "Sticker", "DATA", "payload 4.4.4 (sticker) or 4.4.14 (creative-tool item)"),
     6: ("STATUS", "Status event", "DATA", "payload 4.4.8 (status message: streak, retention change, ...)"),
-    7: ("UNASSIGNED_7", "Unknown type 7", "INFER", "not present in this evidence; the numbering below leaves 7 unused"),
-    8: ("LOCATION", "Location", "PRIOR", "published research; absent in this evidence"),
+    7: ("UNASSIGNED_7", "Unknown type 7", "INFER", "no example examined; the numbering below leaves 7 unused"),
+    8: ("LOCATION", "Location", "PRIOR", "published research; no example examined"),
     9: ("STATUS_SAVE_TO_CAMERA_ROLL", "Saved-to-camera-roll notice", "DATA",
         "payload 4.4.8.7. The app's native library defines its status types in an order whose 8th entry is the retention "
-        "change (slot 8, proven) and whose 7th is SaveToCameraRollStatusMessage; the payload names a user and typed item "
-        "counts. Agrees with published research. One example in this evidence."),
+        "change (slot 8, clear from its content) and whose 7th is SaveToCameraRollStatusMessage; the payload names a user and typed item "
+        "counts. Agrees with published research. Rare: rests on few examples."),
     10: ("STATUS_CONVERSATION_CAPTURE_SCREENSHOT", "Screenshot notice", "DATA",
          "payload 4.4.8.1 = ScreenCaptureStatusMessage (first status type the native library defines) with type field 0, "
          "and the app's ScreenCaptureMessageType is Screenshot=0 / ScreenRecord=1. Agrees with published research. "
          "The notice covers screenshots of a chat, a call, a friendship profile, a group profile or a snap; which of "
          "these it was is not decoded."),
-    11: ("STATUS_CONVERSATION_CAPTURE_RECORD", "Screen-recording notice", "PRIOR", "published research; follows from 10; absent in this evidence"),
+    11: ("STATUS_CONVERSATION_CAPTURE_RECORD", "Screen-recording notice", "PRIOR", "published research; follows from 10; no example examined"),
     12: ("STATUS_CALL_MISSED_VIDEO?", "Missed video call (unverified)", "PRIOR", "published research"),
     13: ("STATUS_CALL_MISSED_AUDIO?", "Missed audio call (unverified)", "PRIOR", "published research"),
     16: ("LIVE_LOCATION_SHARE?", "Live location (unverified)", "PRIOR", "published research"),
@@ -47,8 +48,8 @@ CONTENT_TYPES = {
 # Payload slot inside message_content field 4.4 -> kind.  Used as the primary
 # classifier (robust across app versions) – content_type is shown alongside.
 # Field 8 of a media reference (message_content 4.5[].1.8): numbered like the app's own enum
-# com/snapchat/client/messaging/MediaReferenceType (APK); 9 is not in that enum and is proven on data:
-# every cached video carrying 9 has no sound track.  name -> (label, basis)
+# com/snapchat/client/messaging/MediaReferenceType (APK); 9 is not in that enum and follows from the
+# files: the cached videos carrying it have no sound track.  name -> (label, basis)
 MEDIA_REF_TYPE = {
     0: ("unassigned", "Media", "APK"), 1: ("overlay", "Overlay", "APK"), 2: ("image", "Photo", "APK"),
     3: ("video", "Video", "APK"), 4: ("asset_bundle", "Asset bundle", "APK"), 5: ("audio", "Audio", "APK"),
@@ -64,7 +65,7 @@ PAYLOAD_SLOTS = {
 
 # Status message slot inside 4.4.8 (StatusMessage oneof).  Type names exist in
 # libclient.so (e.g. snapchat.messaging.StreakStatusMessage) but not their
-# field numbers, so each mapping here is proven from content.
+# field numbers, so each mapping here follows from what the payload holds.
 STATUS_SLOTS = {
     21: ("STREAK", "DATA", "21.1=2 + 21.2=count matches feed_entry.latest_expired_streak_count"),
     8: ("RETENTION_POLICY_CHANGE", "DATA", "carries ConversationRetentionPolicy durations (e.g. 86400s / 2678400s)"),
@@ -83,8 +84,8 @@ STATUS_SLOTS = {
     24: ("STATUS_24?", "INFER", "one user and two small integers; by the native order LiveLocationGroupShare or Countdown"),
 }
 # Order in which libclient.so defines the status message types (their names are in the binary; their field
-# numbers are not).  Positions 1 and 5-8 agree with the payload slot numbers seen in the evidence and slot 8
-# is proven independently, but STREAK is 22nd here and slot 21 in the data, so the two are not identical
+# numbers are not).  Positions 1 and 5-8 agree with the payload slot numbers and slot 8 is clear from
+# its content, but STREAK is 22nd here and slot 21 in the data, so the two are not identical
 # beyond position 8: use this list as a candidate set, never as a lookup table.
 NATIVE_STATUS_ORDER = [
     "ScreenCapture", "ParticipantChange", "Calling", "NameChange", "MessageErase", "GroupChatCreated", "SaveToCameraRoll",
@@ -98,25 +99,25 @@ NATIVE_STATUS_ORDER = [
 CAPTURE_TARGETS = ["chat", "call", "friendship profile", "group profile", "snap"]
 SCREEN_CAPTURE_TYPE = {0: "Screenshot", 1: "Screen recording"}     # com.snap.chat_status.ScreenCaptureMessageType
 
-# Inside a snap payload (message_content 4.4.11).  Each path was established on this evidence:
+# Inside a snap payload (message_content 4.4.11).  Each path was established from the values it holds:
 SNAP_CAPTION_PATHS = [(5, 1, 2, 1), (5, 1, 4, 3, 2, 1), (13, 4, 1, 2, 12, 32, 3, 2, 1), (13, 4, 1, 3, 32, 3, 2, 1)]
-SNAP_CAPTION_BASIS = ("DATA", "free text typed on the snap; where two of the paths are present they hold the same text "
-                              "(463 of 466 snaps), and a sibling field names the caption font (Classic, Elegant, ...)")
+SNAP_CAPTION_BASIS = ("DATA", "free text typed on the snap; where two of the paths are present they nearly always hold "
+                              "the same text, and a sibling field names the caption font (Classic, Elegant, ...)")
 SNAP_PLACE_PATHS = [(5, 1, 4, 3, 3, 1), (13, 4, 1, 2, 12, 32, 3, 3, 1), (13, 4, 1, 3, 32, 3, 3, 1)]
 SNAP_PLACE_BASIS = ("DATA", "place sticker: an 18-byte place reference, an integer and the venue name as shown on the snap")
 SNAP_LENS_PATHS = [(11, 1), (9, 1, 3, 1)]
-SNAP_LENS_BASIS = ("DATA", "integer that is a lens ID in the device's own lens tables for about 70% of snaps that carry it "
+SNAP_LENS_BASIS = ("DATA", "integer that is a lens ID in the device's own lens tables for most snaps that carry it "
                            "(the tables hold only lenses this device has seen); the name comes from those tables")
 # Chat streak status lines (payload 4.4.8.21 field 1). The app's texts are "YOU AND $0 STARTED A STREAK" and
 # "YOUR $0-DAY STREAK ENDED"; only event 2 carries a day count, as only the second text has one.
 STREAK_EVENT = {1: "Streak started", 2: "Streak ended"}
 
-# message_content field 6 (MessageMetadata).  Proven by 100% agreement with
-# the derived columns documented in arroyo.db's own CREATE TABLE comments.
+# message_content field 6 (MessageMetadata).  Established by comparison with the derived columns that
+# arroyo.db's own CREATE TABLE comments document; crosscheck.py repeats the comparison on every case.
 METADATA_LISTS = {
-    4: ("seen_by", "DATA", "8265/8265 rows: owner in list <=> is_viewed_by_user"),
-    5: ("released_by", "DATA", "8265/8265 rows: len == released_by_count and owner <=> is_released_by_user"),
-    6: ("saved_by", "DATA", "8265/8265 rows: non-empty <=> is_saved"),
+    4: ("seen_by", "DATA", "owner in list <=> is_viewed_by_user"),
+    5: ("released_by", "DATA", "len == released_by_count and owner <=> is_released_by_user"),
+    6: ("saved_by", "DATA", "non-empty <=> is_saved"),
     10: ("user_list_6_10", "INFER", "unnamed user list: not proven to be screenshotted_by (or any other named list). It was only ever seen "
                                     "together with a replay record naming the same user(s), never alone, and on only some replayed snaps; "
                                     "the app's own logic treats a screenshot as a different list from a replay"),
@@ -125,7 +126,7 @@ METADATA_LISTS = {
 # mentionedUserIds, screenShottedBy, screenRecordedBy, reactions, replayedByUsers (ReplayMetadata = user + count).
 # Only their names are in the app; the protobuf field numbers are not, so each number is tied to a name by data.
 # Field 6.18 is the only repeated {user, integer} pair besides reactions, i.e. the shape of ReplayMetadata, and
-# its user always also appears in seen_by (153/153 snaps of the reference dataset).
+# its user always also appears in seen_by.
 REPLAY_FIELD = 18
 REPLAY_BASIS = ("replayed_by", "INFER", "6.18 = repeated {user, count}: the shape of ReplayMetadata (APK); user is always in seen_by")
 APK_METADATA_LISTS = ["seenBy", "openedBy", "savedBy", "mentionedUserIds", "screenShottedBy", "screenRecordedBy",

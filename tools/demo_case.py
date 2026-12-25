@@ -301,9 +301,18 @@ ARROYO_SCHEMA = """
     pinned_timestamp_ms integer);
   create table conversation_message(client_conversation_id text not null, client_message_id integer not null,
     server_message_id integer, message_content blob not null, message_state_type text not null,
-    creation_timestamp integer not null, read_timestamp integer not null, is_saved integer not null,
-    content_type integer not null, sender_id text, quoted_server_message_id integer, bundle_id text,
+    creation_timestamp integer not null,
+    read_timestamp integer not null, -- timestamp when the message is first marked read by any participants
+    is_saved integer not null, -- bool. set to true iff message_content.metadata().saved_by_size() > 0
+    content_type integer not null, -- type of the content as defined in message.content.contents().content_type()
+    sender_id text, -- message.content.sender_id()
+    quoted_server_message_id integer, -- nullable if message is not a reply to another message
+    bundle_id text, -- nullable. If the message is part of a message bundle
     content_read_release_policy integer not null default 0,
+    is_viewed_by_user integer not null default 0, -- bool. set to true iff message.content.metadata().read_by() contains current user
+    released_by_count integer not null default 0, -- size of message.content.metadata().released_by_size() list
+    is_released_by_user integer not null default 0, -- bool. true iff message is released by user
+    remote_media_count integer not null default 0, -- size of the media reference list
     primary key(client_conversation_id, client_message_id));
   create table snap_download_status_info(client_conversation_id text, client_message_id integer,
     server_message_id integer, download_status integer, primary key(client_conversation_id, server_message_id));
@@ -390,10 +399,11 @@ def build_demo_tree(out_dir: str, assets_dir: Optional[str] = None, seed: int = 
         for i, m in enumerate(c["msgs"], start=1):
             read_ts = m.created + m.read_after_s * 1000 if (m.seen and m.read_after_s) else 0
             blob = encode(m, c["id"], i, read_ts)
-            a.execute("insert into conversation_message values(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            a.execute("insert into conversation_message values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                       (c["id"], i, i, blob, "COMMITTED", m.created, read_ts, 1 if m.saved else 0,
                        m.content_type if m.content_type is not None else CT.get(m.kind, 1),
-                       P[m.sender]["id"], m.quote, m.bundle[0] if m.bundle else None, 0))
+                       P[m.sender]["id"], m.quote, m.bundle[0] if m.bundle else None, 0,
+                       int("kabir" in m.seen), 0, 0, int(bool(m.media and m.media.get("media_id")))))
             if m.deleted:
                 deleted.append((c["id"], i))
     a.commit()

@@ -3,9 +3,9 @@ import gzip
 import os
 import tempfile
 
-ROWS = [("Hyderabad", 17.38405, 78.45636, "PPLA", "IN", "Telangana", 6993262),
-        ("Vijayawada", 16.50745, 80.64660, "PPL", "IN", "Andhra Pradesh", 1048240),
-        ("Ghat", 25.1, 82.5, "PPL", "IN", "Uttar Pradesh", 1200)]       # a short common word must not match by itself
+ROWS = [("Northport", -17.38, -21.54, "PPLA", "ZZ", "North Region", 6900000),       # invented towns in the open ocean
+        ("Southbay", -16.51, -19.35, "PPL", "ZZ", "South Region", 1000000),
+        ("Vale", 25.1, -40.5, "PPL", "ZZ", "East Region", 1200)]                  # a short common word must not match by itself
 
 
 def small_gazetteer():

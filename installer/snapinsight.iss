@@ -1,9 +1,9 @@
 ; Installer for SnapInsight (Inno Setup 6).
 ; Built by tools/build_windows.py, which passes the version and the folder PyInstaller produced:
-;   iscc /DAppVersion=1.3.0 /DSourceDir=..\build\pyi-dist\SnapInsight installer\snapinsight.iss
+;   iscc /DAppVersion=1.3.1 /DSourceDir=..\build\pyi-dist\SnapInsight installer\snapinsight.iss
 
 #ifndef AppVersion
-  #define AppVersion "1.3.0"
+  #define AppVersion "1.3.1"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\build\pyi-dist\SnapInsight"

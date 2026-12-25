@@ -27,7 +27,7 @@ from snapinsight.server.app import Api  # noqa: E402
 PNG = (b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89"
        b"\x00\x00\x00\rIDATx\x9cc\xf8\xcf\xc0\xf0\x1f\x00\x05\x00\x01\xff\x89\x99=\x1d\x00\x00\x00\x00IEND\xaeB`\x82")
 AVATAR = "99000111222_7-s5"
-SELFIE = "10226021"
+SELFIE = "12345678"
 CACHE_KEY = "0123456789abcdef0123456789abcdef"
 SECRET = b"\xde\xad\xbe\xef" * 36
 PIC_URL = "https://cdn.example.invalid/aps/bolt/profile-picture-1"

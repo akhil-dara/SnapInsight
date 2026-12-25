@@ -12,8 +12,8 @@ DAY = 86_400_000
 
 class UserAgent(unittest.TestCase):
     def test_a_memory_user_agent_is_split_into_app_android_and_model(self):
-        ua = "Snapchat/13.84.0.50 (SM-X999; Android 16#U.R4T3.248d671#36; gzip) V/MUSHROOM"
-        self.assertEqual(travel.parse_user_agent(ua), {"app": "13.84.0.50", "model": "SM-X999", "android": "16"})
+        ua = "Snapchat/13.50.0.41 (PX-100; Android 15#AB1C.250101.001#1; gzip) V/MUSHROOM"
+        self.assertEqual(travel.parse_user_agent(ua), {"app": "13.50.0.41", "model": "PX-100", "android": "15"})
 
     def test_anything_else_is_not_guessed(self):
         self.assertIsNone(travel.parse_user_agent("Mozilla/5.0"))
@@ -54,27 +54,27 @@ class Away(unittest.TestCase):
         return [{"ts": d * DAY, "cc": cc, "label": lab, "tz": tz} for d, cc, lab, tz in spec]
 
     def test_home_is_where_most_records_are_and_a_trip_is_a_run_abroad(self):
-        p = self.pts([(1, "IN", "Hyderabad", "Asia/Kolkata"), (2, "IN", "Hyderabad", "Asia/Kolkata"), (3, "IN", "Pune", "Asia/Kolkata"),
-                      (10, "AE", "Dubai", "Asia/Dubai"), (11, "US", "Dallas", "America/Chicago"), (12, "US", "Dallas", "America/Chicago"),
-                      (20, "US", "New York", "America/New_York"), (30, "IN", "Hyderabad", "Asia/Kolkata")])
+        p = self.pts([(1, "PT", "Lisbon", "Europe/Lisbon"), (2, "PT", "Lisbon", "Europe/Lisbon"), (3, "PT", "Porto", "Europe/Lisbon"),
+                      (10, "ES", "Madrid", "Europe/Madrid"), (11, "FR", "Paris", "Europe/Paris"), (12, "FR", "Paris", "Europe/Paris"),
+                      (20, "FR", "Lyon", "Europe/Paris"), (30, "PT", "Lisbon", "Europe/Lisbon")])
         r = travel.away_periods(p)
-        self.assertEqual(r["home"], "IN")
+        self.assertEqual(r["home"], "PT")
         self.assertEqual(len(r["periods"]), 1)
         t = r["periods"][0]
         self.assertEqual((t["start"], t["end"], t["records"]), (10 * DAY, 20 * DAY, 4))
-        self.assertEqual([c["cc"] for c in t["countries"]], ["US", "AE"])
-        self.assertEqual(t["countries"][0]["name"], "United States")
-        self.assertIn("America/Chicago", t["time_zones"])
+        self.assertEqual([c["cc"] for c in t["countries"]], ["FR", "ES"])
+        self.assertEqual(t["countries"][0]["name"], "France")
+        self.assertIn("Europe/Paris", t["time_zones"])
 
     def test_two_trips_without_records_at_home_between_them_are_split_by_a_long_gap(self):
-        p = self.pts([(1, "IN", "x", ""), (2, "IN", "x", ""), (3, "IN", "x", ""), (5, "NP", "Kathmandu", ""), (6, "NP", "Kathmandu", ""),
-                      (80, "TH", "Bangkok", ""), (81, "TH", "Bangkok", "")])
+        p = self.pts([(1, "PT", "x", ""), (2, "PT", "x", ""), (3, "PT", "x", ""), (5, "IS", "Reykjavik", ""), (6, "IS", "Reykjavik", ""),
+                      (80, "JP", "Kyoto", ""), (81, "JP", "Kyoto", "")])
         r = travel.away_periods(p)
-        self.assertEqual([[c["cc"] for c in t["countries"]] for t in r["periods"]], [["NP"], ["TH"]])
+        self.assertEqual([[c["cc"] for c in t["countries"]] for t in r["periods"]], [["IS"], ["JP"]])
 
     def test_no_records_or_one_country_means_no_trips(self):
         self.assertEqual(travel.away_periods([])["periods"], [])
-        self.assertEqual(travel.away_periods(self.pts([(1, "IN", "x", ""), (9, "IN", "y", "")]))["periods"], [])
+        self.assertEqual(travel.away_periods(self.pts([(1, "PT", "x", ""), (9, "PT", "y", "")]))["periods"], [])
 
 
 if __name__ == "__main__":

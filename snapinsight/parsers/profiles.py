@@ -9,8 +9,7 @@ Two case tables are filled:
 ``user_pictures``  Bitmoji / profile pictures tied to a user, with the cached
                    file when it is still on the device.
 
-Picture linking (proven on the reference dataset, 13,859 avatar ids, each
-used by exactly one user):
+Picture linking (each avatar id belongs to exactly one user):
 
   main.db Friend.bitmojiAvatarId
     == the avatar id inside cache_controller.db CACHE_FILE_CLAIM.EXTERNAL_KEY
@@ -27,6 +26,7 @@ import re
 from collections import Counter, defaultdict
 from typing import Dict, List, Optional
 
+from ..proto import readable
 from ..sqlite_forensics import open_copy
 
 MAIN = "databases/main.db"
@@ -54,13 +54,12 @@ FRIEND_FIELDS = {
     "birthday": ("Birthday", "birthday", "DATA",
                  "Stored as (month << 32) | day. Snapchat does not store a birth year for other users."),
     "score": ("Snap score (as last synced)", "int", "DATA",
-              "The friend's Snap score as the phone last received it. Checked on the reference dataset against the app's own "
-              "profile screen (stored value slightly below the on-screen value a few days later, as a rising score should be). "
+              "The friend's Snap score as the phone last received it; the app's profile screen can show a newer, higher one. "
               "The same number is in the FriendScore table with its update time."),
     "addedTimestamp": ("Owner added this user", "ts", "DATA", "Unix milliseconds. 0 when the other user added the owner first (the app itself rewrites link type 1 with addedTimestamp 0 as 6)."),
     "reverseAddedTimestamp": ("This user added the owner", "ts", "DATA", "Unix milliseconds. Stored as its own column: for many mutual friends it equals addedTimestamp to the millisecond, which is what the database holds, not a copy made by this tool."),
     "linkCreationTs": ("Friend link created", "ts", "SCHEMA", "Unix milliseconds."),
-    "friendLinkType": ("Relationship type", "link", "DATA", "0, 1 and 6 proven by the add-time pattern; 2-5 and 7 follow published research (PRIOR)."),
+    "friendLinkType": ("Relationship type", "link", "DATA", "0, 1 and 6 follow from the add-time pattern; 2-5 and 7 follow published research (PRIOR)."),
     "streakLength": ("Streak length (days)", "int", "SCHEMA", None),
     "streakExpiration": ("Streak expires", "ts", "SCHEMA", "Unix milliseconds."),
     "friendmojis": ("Friend emoji", "text", "SCHEMA", "Emoji categories shown next to the name."),
@@ -161,7 +160,7 @@ def render(col: str, v, kind: Optional[str] = None):
             return "", "(empty)"
         try:
             t = b.decode("utf-8")
-            if t.isprintable():
+            if readable(t):
                 return t, t
         except UnicodeDecodeError:
             pass

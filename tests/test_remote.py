@@ -176,8 +176,8 @@ if __name__ == "__main__":
 
 
 class ParallelRun(unittest.TestCase):
-    """remote.run downloads several items at once, records each exactly once, and stops every worker when the
-    network fails.  The case database is synthetic; the server is a fake."""
+    """remote.run downloads several items at once and records each exactly once (test_remote_run.py covers how a run
+    copes with a bad connection).  The case database is synthetic; the server is a fake."""
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -231,15 +231,3 @@ class ParallelRun(unittest.TestCase):
         c = sqlite3.connect(os.path.join(self.tmp, "remote.db"))
         self.assertEqual(c.execute("select count(*), count(distinct media_id) from remote_media").fetchone(), (30, 30))
         c.close()
-
-    def test_network_error_stops_all_workers(self):
-        def get(url):
-            return -1, b"", {"error": "offline"}
-        try:
-            stats = remote.run(self.tmp, scope="all", limit=30, delay=0, get=get, workers=6)
-        except Exception as e:
-            if "custody" in str(e) or "no such table" in str(e):
-                self.skipTest("custody writer needs a full case: " + str(e))
-            raise
-        self.assertIn("stopped", stats)
-        self.assertLessEqual(stats["asked"], 6, "no worker starts a new item after the network failed")

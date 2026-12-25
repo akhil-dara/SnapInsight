@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """
-identity_friends_extract.py - Snapchat Android (14.36.1.0 / vc 334322) account-owner identity
-and social-graph extractors.
+The account owner's identity and the social graph: readers for the account and friend stores.
 
 Every extractor takes `root` (path to a com.snapchat.android data folder, or a scratch tree laid out
 identically) and returns list[dict]. Every dict carries `_source` ('relpath:table:rowid' or
@@ -37,6 +36,8 @@ import sys
 import tempfile
 import uuid
 import xml.etree.ElementTree as ET
+
+from ...proto import readable
 
 # --------------------------------------------------------------------------------------------
 # constants / enums
@@ -508,7 +509,7 @@ def extract_arroyo_session_values(root):
             v = r['value']
             try:
                 vs = v.decode('utf-8')
-                if not vs.isprintable():
+                if not readable(vs):
                     raise UnicodeDecodeError('x', b'', 0, 1, 'np')
             except UnicodeDecodeError:
                 vs = 'hex:' + v.hex()
@@ -696,8 +697,7 @@ def _one_to_one_conversations(root, owner):
 def extract_fidelius(root):
     """E2E (Fidelius) identity/device key material: presence only, key bytes fingerprinted/masked."""
     out = []
-    rel = 'databases/21df1dee-6606-e8a7-bfc2-f3b089b39de5_fidelius.db'
-    # the fidelius db name is '<hash>_fidelius.db'; find it generically
+    # the database is named '<hash>_fidelius.db'
     ddir = os.path.join(root, 'databases')
     cands = [f for f in os.listdir(ddir) if f.endswith('_fidelius.db')] if os.path.isdir(ddir) else []
     for fn in cands + ['fidelius_database.db']:

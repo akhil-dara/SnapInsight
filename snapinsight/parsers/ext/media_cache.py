@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-media_cache_extract.py  -  Snapchat Android (14.36.1.0 / vc 334322) cached-media extractor.
+Cached media: which file belongs to which message, story or Memory.
 
 Covers:
   * databases/native_content_manager/cache_controller.db
@@ -21,7 +21,7 @@ Every returned dict carries `_source` ('relpath:table:rowid' or 'relpath[:offset
 SQLite databases are ALWAYS opened from a temporary copy (db + -wal + -shm + -journal).
 Only stdlib is required.
 
-Enum provenance (see media_cache.md):
+Where the enums come from:
   MediaContextType   : com/snapchat/client/mdp_common/MediaContextType.java (djinni; DB int == ordinal, verified)
   ContentAttribution : native protobuf enum recovered from lib/arm64-v8a/libclient.so (name blob @0x44f02c)
   DeletionReason     : native protobuf enum from libclient.so (name blob @0x43e597)  - NOT the djinni
@@ -41,6 +41,8 @@ import sqlite3
 import struct
 import sys
 import tempfile
+
+from ...proto import readable
 
 # ----------------------------------------------------------------------------------------------
 # Enumerations
@@ -304,7 +306,7 @@ def detect_type(h, size=None):
         return 'protobuf'
     try:
         t = h[:512].decode('utf-8')
-        if all(ch.isprintable() or ch in '\r\n\t' for ch in t):
+        if readable(t):
             return 'text'
     except UnicodeDecodeError:
         pass

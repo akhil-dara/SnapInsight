@@ -284,11 +284,28 @@ def write_report(case_path: str, out: Optional[str] = None, transcripts: bool = 
               for a in q("select * from artifact_catalog order by category, title")) + "</table>")
     w("<h2 id='meth'>7. Method & interpretation basis</h2><p>Every decoded field carries one of five bases:</p><table>"
       "<tr><th>APK</th><td>Read from the decompiled Snapchat 14.36.1.0 app (unobfuscated djinni class).</td></tr>"
-      "<tr><th>DATA</th><td>Proven by correlation over this evidence (e.g. a protobuf field agrees with a column the database itself documents on every row) or by unambiguous content.</td></tr>"
-      "<tr><th>PRIOR</th><td>Published by earlier research or tools; not independently proven here.</td></tr>"
+      "<tr><th>DATA</th><td>Established by comparison: the value agrees with an independent record of the same fact in Snapchat's own data (for example a column the database itself documents), or its content is unambiguous.</td></tr>"
+      "<tr><th>PRIOR</th><td>Published by earlier research; not established independently.</td></tr>"
       "<tr><th>INFER</th><td>Best interpretation; treat with caution.</td></tr>"
       "<tr><th>SCHEMA</th><td>The meaning is the app's own database column name; nothing beyond the name is claimed.</td></tr></table>"
       "<p>Message <code>read_timestamp</code> is the time the message was first read by <i>any</i> participant, not necessarily the account owner.</p>")
+    from .crosscheck import results_of
+    compared = results_of(lambda k: json.loads(meta[k]) if k in meta else None)
+    w("<h3>Decoding checked against Snapchat</h3>")
+    if compared:
+        w("<p>Snapchat keeps each message as one encoded block and, next to it, columns its own code filled from that block. SnapInsight decodes the "
+          "block itself; the table compares its reading with Snapchat's, record by record, on the evidence of this case.</p>"
+          "<table><tr><th>Question</th><th>Snapchat's own record of it</th><th>Compared</th><th>Agree</th><th>Differ</th></tr>")
+        for g in compared:
+            for c in g["checks"]:
+                differ = f"{c['differ']:,}" + (f"<br><span class='mono'>{esc('; '.join(c['rows'][:10]))}</span>" if c["differ"] else "")
+                w(f"<tr><td>{esc(g['title'])}: {esc(c['what'])}</td><td><span class='mono'>{esc(c['column'])}</span>" +
+                  (f"<br><span class='muted'>{esc(c['meaning'])}</span>" if c["meaning"] else "") +
+                  f"</td><td>{c['agree'] + c['differ']:,}" + (f"<br><span class='muted'>{c['only_column']:,} more stand only in the column</span>" if c["only_column"] else "") +
+                  f"</td><td>{c['agree']:,}</td><td>{differ}</td></tr>")
+        w("</table>")
+    else:
+        w("<p>This case was processed by a version that did not make this comparison yet.</p>")
     if transcripts:
         w("<h2 id='tr'>8. Transcripts</h2><p class='note'>Recovered messages are shown with a dashed outline and a RECOVERED stamp. Times are UTC.</p>")
         for c in convs:

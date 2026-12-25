@@ -1,7 +1,7 @@
 name: Release
 
-# A version tag (v1.3.0) builds the Windows program, its portable zip and its installer and attaches them
-# to a draft GitHub release for review. "Run workflow" builds the same files without a release.
+# A version tag (v1.3.1) tests the code, builds the Windows program, its portable zip and its installer, and
+# publishes them as a GitHub release. "Run workflow" builds the same files for review, without a release.
 on:
   push:
     tags: ["v*"]
@@ -106,4 +106,3 @@ jobs:
           name: SnapInsight ${{ needs.windows.outputs.version }}
           body_path: notes/release-notes.md
           files: dist/*
-          draft: true          # reviewed and published by hand

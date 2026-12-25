@@ -11,6 +11,7 @@ from collections import Counter
 from typing import Dict
 
 from ..case import jdump
+from ..proto import readable
 from ..sqlite_forensics import RecordCarver, open_copy
 
 SKIP = {"databases/arroyo.db"}
@@ -63,7 +64,7 @@ def _short(v):
         b = bytes(v)
         try:
             s = b.decode("utf-8")
-            if s.isprintable():
+            if readable(s):
                 return s[:60]
         except UnicodeDecodeError:
             pass

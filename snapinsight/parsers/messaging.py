@@ -1,6 +1,6 @@
 """arroyo.db – conversations and messages (live + recovered).
 
-Field paths used below were each validated against the evidence.  Summary:
+Field paths used below (enums.py says what each meaning rests on, crosscheck.py compares them on every case):
 
   message_content
     1            server message id
@@ -14,7 +14,7 @@ Field paths used below were each validated against the evidence.  Summary:
     4.5[].3..2   21-char media id  ->  cache_controller.db EXTERNAL_KEY suffix
     …19.1 / 19.2 32-byte AES key / 16-byte IV of a media item
     6.1 / 6.2    created / read ms
-    6.4 / 6.5 / 6.6   seen_by / released_by / saved_by (proven 100%)
+    6.4 / 6.5 / 6.6   seen_by / released_by / saved_by (compared with their columns on every case)
     6.12.1       quoted server message id
     6.14[]       reactions: 1.1 user, 2.1 intention, 2.2 emoji, 3 reaction id
     6.19         bundle: 1 bundle id, 2 index, 3 size
@@ -27,7 +27,7 @@ import uuid
 from collections import Counter, defaultdict
 from typing import Dict, List, Optional, Tuple
 
-from .. import enums, proto
+from .. import crosscheck, enums, proto
 from ..case import jdump
 from ..sqlite_forensics import RecordCarver, open_copy
 
@@ -158,6 +158,7 @@ def decode_message(blob: bytes, owner: Optional[str]) -> Dict:
             if w and h and 16 <= w <= 10000 and 16 <= h <= 10000:
                 dims.append((w, h))
     media_refs = proto.find_all(fields, (4, 5))
+    d["media_lists"] = len(media_refs)
     idx = 0
     for mr in media_refs:
         for item in (mr.children or []):
@@ -226,7 +227,9 @@ def decode_message(blob: bytes, owner: Optional[str]) -> Dict:
     d["reactions"] = reactions
     d["quoted_pb"] = proto.get_int(md, (12, 1))
     b = proto.first(md, (19,))
+    d["bundle_pb"] = None
     if b is not None and b.children:
+        d["bundle_pb"] = proto.get_uuid(b.children, (1, 1)) or _uuid_from(proto.first(b.children, (1,))) or proto.get_text(b.children, (1,))
         d["bundle_index"] = proto.get_int(b.children, (2,), 0)
         bs = proto.get_int(b.children, (3,))
         d["bundle_size"] = bs if isinstance(bs, int) and 1 <= bs <= MAX_BUNDLE_SIZE else None
@@ -302,14 +305,14 @@ def _share(payload, slot, d) -> Optional[str]:
               "note": "story id, media type and a map position (latitude, longitude, zoom); the app's MapShare type has these three fields"}
     elif sub == 8:
         sh = {"type": "media_card", "label": "Shared photo or video", "basis": "INFER",
-              "note": "carries one media key and a 270 x 480 size, the size of Cameo frames on this phone"}
+              "note": "carries one media key and a 270 x 480 size, the size of Cameo frames"}
     elif sub == 22:
         ids = [x for x in _strings(k, 6, 10) if "#" in x or x.isdigit()]
         sh = {"type": "item", "label": "Shared item", "basis": "INFER", "ids": ids,
               "note": "two numeric ids and a time; which Snapchat feature it came from is not decoded"}
     elif sub == 29:
         sh = {"type": "business", "label": "Content from a public account", "basis": "INFER",
-              "note": "empty payload; every example on this phone was sent by a business or public account"}
+              "note": "empty payload; known only from business and public accounts"}
     else:
         sh = {"type": f"share_{sub}", "label": "Shared item", "basis": "INFER", "note": f"share slot 4.4.5.{sub} not decoded"}
     sh["slot"] = f"4.4.5.{sub}" if sub else "4.4.5"
@@ -410,7 +413,7 @@ def _status(payload, d) -> Optional[str]:
     if sub.num == 6:
         members = [u for u in (_uuid_from(proto.first(m.children, (1,))) for m in proto.find_all(k, (2,)) if m.children) if u]
         d["details"]["group_created"] = {"creator": proto.get_uuid(k, (1, 1)), "members": members,
-                                         "name": next((f.text for f in k if f.wt == 2 and not f.children and f.is_printable_text), None)}
+                                         "name": next((f.text for f in k if f.num not in (1, 2) and f.is_printable_text), None)}
         return f"Group chat created ({len(members)} members listed)"
     if sub.num == 14:
         return "Notice at the start of the conversation"
@@ -432,7 +435,8 @@ def _snap_extras(payload, d) -> Optional[str]:
     caps: List[str] = []
     for path in enums.SNAP_CAPTION_PATHS:
         for f in proto.find_all(k, path):
-            if not f.children and f.is_printable_text and f.text.strip() and f.text not in caps:
+            # the path says it is text; a short word can be a valid nested message by accident ("hi", "8888")
+            if f.is_printable_text and f.text.strip() and f.text not in caps:
                 caps.append(f.text)
     places = []
     for path in enums.SNAP_PLACE_PATHS:
@@ -584,8 +588,11 @@ def parse(ctx) -> Dict:
         # ---- write messages ------------------------------------------------------
         conv_stats = defaultdict(Counter)
         conv_ts = defaultdict(list)
+        check = crosscheck.Messages(con)
         for origin, rstatus, conf, source, r, extra in msgs:
             dec = decode_message(r["message_content"], owner)
+            if origin == "live":
+                check.add(r, dec, owner, source)
             ct = r.get("content_type")
             if ct is None:
                 ct = dec["ct_proto"]
@@ -633,6 +640,9 @@ def parse(ctx) -> Dict:
                 conv_ts[r["client_conversation_id"]].append(ts)
             stats["messages_" + (rstatus or "live")] += 1
             stats["kind_" + dec["kind"]] += 1
+
+        case.set_meta(crosscheck.KEY + check.id, check.result())
+        ctx.log(check.sentence())
 
         # ---- write conversations -----------------------------------------------
         for cid, (r, meta, fe) in conv_rows.items():
@@ -690,7 +700,7 @@ def _sender(row: Dict, dec: Dict, origin: str) -> Optional[str]:
     """Sender of a message.  A live row's column is authoritative.  In a carved row the sender
     column sits late in the record and can be overwritten, while the same id inside the message
     blob (field 2.1) is covered by the blob's own structure, so the blob wins when they differ
-    or when the column is not a UUID (16 of 398 free-space rows on the reference dataset)."""
+    or when the column is not a UUID."""
     col, pb = row.get("sender_id"), dec.get("sender_pb")
     col_ok = isinstance(col, str) and bool(_UUID_RX.match(col))
     if origin == "live":

@@ -1,7 +1,7 @@
 """Friends and every other known Snapchat user (main.db + supporting tables).
 
-friendLinkType values 0 / 1 / 6 are proven on this evidence by the add-time
-pattern (both timestamps / owner-added only / they-added only).  2–5 follow
+friendLinkType values 0 / 1 / 6 follow from the add-time pattern that goes
+with each (both timestamps / owner-added only / they-added only).  2–5 follow
 published research (FriendLinkType) and are labeled PRIOR.
 Birthday is stored as (month << 32) | day.
 """

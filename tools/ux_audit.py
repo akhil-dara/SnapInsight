@@ -22,7 +22,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 DEFAULT_ROUTES = ["overview", "account", "chats", "@chat", "groups", "people", "@person", "calls", "calendar", "@calendar-day",
-                  "timeline", "media", "memories", "stories", "ai", "map", "traces", "list/saved", "list/unopened", "list/captures",
+                  "timeline", "media", "links", "memories", "stories", "ai", "map", "traces", "list/saved", "list/unopened", "list/captures",
                   "recovery", "recovered", "artifacts", "@artifact", "evidence", "tagged"]
 
 PROBE = r"""
