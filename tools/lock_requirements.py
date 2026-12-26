@@ -16,7 +16,7 @@ from importlib import metadata
 from packaging.requirements import Requirement
 
 LISTS = {
-    "requirements-lock.txt": (["PySide6", "Pillow", "cryptography", "pyinstaller"], "every package the build and CI install"),
+    "requirements-lock.txt": (["PySide6", "Pillow", "cryptography", "bcrypt", "pyinstaller"], "every package the build and CI install"),
     "tests/requirements.txt": (["protobuf"], "every package only the tests need"),
 }
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

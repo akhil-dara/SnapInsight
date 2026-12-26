@@ -21,6 +21,7 @@ from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication
 from snapinsight.desktop import app as desk
 from snapinsight.desktop.media import PosterMaker
+from tests_support_window import leave
 folder = sys.argv[1]
 desk.portable_dir = lambda: folder                       # settings of this drill, not the examiner's own
 desk.register_scheme()
@@ -60,11 +61,11 @@ if "wanted" in sys.argv:
     while len(answers) < 3 and time.time() < end:
         loop = QEventLoop(); QTimer.singleShot(20, loop.quit); loop.exec()
     out["play"] = {"windows": [p.windowTitle() for p in w.players], "answers": sorted(answers)}
-    w.close()                                            # closes the player as well: leaving while it plays can hang in the audio driver
+    w.close()                                            # closes the player as well
     loop = QEventLoop(); QTimer.singleShot(300, loop.quit); loop.exec()
     out["play"]["left open"] = len(w.players)
-print(json.dumps(out), flush=True)
-os._exit(0)
+print(json.dumps(out))
+leave()
 """
 
 
@@ -92,7 +93,7 @@ class VideoPreviews(unittest.TestCase):
         avi(os.path.join(cls.tmp.name, "left.avi"), (0, 255, 0))
         with open(os.path.join(cls.tmp.name, "broken.avi"), "wb") as fh:
             fh.write(b"this is not a video" * 40)
-        env = dict(os.environ, QT_QPA_PLATFORM="offscreen", PYTHONPATH=ROOT)
+        env = dict(os.environ, QT_QPA_PLATFORM="offscreen", PYTHONPATH=os.pathsep.join([ROOT, os.path.join(ROOT, "tests")]))
         run = subprocess.run([sys.executable, "-W", "ignore", "-c", DRILL, cls.tmp.name, "wanted"], capture_output=True, text=True, env=env, timeout=100)
         lines = run.stdout.strip().splitlines()
         if not lines:

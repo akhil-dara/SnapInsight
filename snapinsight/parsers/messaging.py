@@ -27,7 +27,7 @@ import uuid
 from collections import Counter, defaultdict
 from typing import Dict, List, Optional, Tuple
 
-from .. import crosscheck, enums, proto
+from .. import crosscheck, enums, proto, sensitive
 from ..case import jdump
 from ..sqlite_forensics import RecordCarver, open_copy
 
@@ -91,6 +91,17 @@ def media_summary(types) -> Optional[str]:
         parts.append(f"{n} {many}" if n > 1 else one)
     text = parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
     return text[0].upper() + text[1:]
+
+
+def reaction_label(r: Dict) -> str:
+    """What a reaction is, in words.  A reaction is either an emoji the sender picked, stored as text, or one of the
+    app's built-in Bitmoji reactions, stored as a type number (the app's ReactionContent: mIntentionType, mEmoji)."""
+    if r.get("emoji"):
+        return r["emoji"]
+    n = r.get("intention")
+    if n is None:
+        return "Reaction"
+    return enums.REACTION_INTENTION.get(n) or f"Bitmoji reaction, type {n}"
 
 
 def decode_message(blob: bytes, owner: Optional[str]) -> Dict:
@@ -190,6 +201,7 @@ def decode_message(blob: bytes, owner: Optional[str]) -> Dict:
         for i, (k, iv) in enumerate(keys):
             d["media"].append({"idx": i, "media_id": None, "url": None, "key_b64": proto.b64(k),
                                "iv_b64": proto.b64(iv), "width": None, "height": None, "media_type": None})
+    _playback(d)
     if d["kind"] == "media" and d["media"]:
         types = [m["media_type"] for m in d["media"]]
         if all(t == "audio" for t in types):
@@ -220,10 +232,14 @@ def decode_message(blob: bytes, owner: Optional[str]) -> Dict:
     reactions = []
     for r in proto.find_all(md, (14,)):
         k = r.children or []
-        reactions.append({"user": _uuid_from(proto.first(k, (1, 1))) or proto.get_uuid(k, (1, 1)),
-                          "intention": proto.get_int(k, (2, 1)),
-                          "emoji": proto.get_text(k, (2, 2)),
-                          "reaction_id": proto.get_int(k, (3,))})
+        r = {"user": _uuid_from(proto.first(k, (1, 1))) or proto.get_uuid(k, (1, 1)),
+             "intention": proto.get_int(k, (2, 1)),
+             "emoji": proto.get_text(k, (2, 2)),
+             "reaction_id": proto.get_int(k, (3,))}
+        r["label"] = reaction_label(r)
+        if not r.get("emoji") and r.get("intention") in enums.REACTION_GLYPH:
+            r["glyph"] = enums.REACTION_GLYPH[r["intention"]]
+        reactions.append(r)
     d["reactions"] = reactions
     d["quoted_pb"] = proto.get_int(md, (12, 1))
     b = proto.first(md, (19,))
@@ -369,9 +385,11 @@ def refresh_media(db) -> int:
     for mid, raw, kind, summary, det in rows:
         dec = decode_message(bytes(raw), None)
         details = json.loads(det) if det else {}
-        for key in ("video_ms", "voice_note_basis", "voice_note_note"):
+        for key in ("video_ms", "voice_note_basis", "voice_note_note", "playback"):
             if key in dec["details"]:
                 details[key] = dec["details"][key]
+            elif key in ("video_ms", "playback"):      # a reading an earlier version made and this one does not
+                details.pop(key, None)
         new_kind = dec["kind"] if dec["kind"] == "voice_note" else kind
         new_summary = summary or (dec["summary"] if kind in ("media", "voice_note") or new_kind == "voice_note" else None)
         db.execute("update messages set kind=?, summary=?, details=?, captured_ts=? where id=?",
@@ -436,6 +454,33 @@ def _status(payload, d) -> Optional[str]:
     return f"Status event ({name})"
 
 
+def _playback(d) -> None:
+    """How a snap plays: a photo's timer or its no-limit mark, a video's length and whether it repeats.
+
+    The playback record (payload 4.4.11.5.2; the app's model: isInfiniteDuration, timerOrDurationSeconds) holds
+    field 8, the playing time in seconds, or instead of it field 6, an empty record that marks no time limit.  Where
+    the same capture was saved to Memories, field 8 equals that record's duration and field 6 goes with its
+    is_infinite_duration.  Field 5 is 1 on every video with sound and says nothing about repeating.  Whether the
+    snap is a photo or a video is the type of its media reference: the media record's duration slot (5.1.1.15) holds
+    10000 on many photos, so it is kept as a length for a video only."""
+    raw, vms = d.pop("_play", None), d.pop("_vms", None)
+    if d["kind"] != "snap":
+        return
+    types = {m.get("media_type") for m in d["media"]} - {None}
+    kind = "video" if types & {"video", "video_no_sound"} else "photo" if "image" in types else None
+    if kind == "video" and vms:
+        d["details"]["video_ms"] = vms
+    if raw is None:
+        return
+    secs = raw["seconds"] if raw["seconds"] and 1 <= raw["seconds"] <= 60 else None
+    if kind == "video":
+        label = "Loops" if raw["no_limit"] else "Plays once" if secs or raw["ms"] else None
+        d["details"]["playback"] = {"kind": "video", "seconds": secs, "no_limit": raw["no_limit"], "ms": raw["ms"] or vms, "label": label}
+    else:
+        label = f"{secs} s" if secs else "No limit" if raw["no_limit"] else None
+        d["details"]["playback"] = {"kind": kind, "seconds": secs, "no_limit": raw["no_limit"], "label": label}
+
+
 def _snap_extras(payload, d) -> Optional[str]:
     """Caption text, place stickers and lens ID carried inside a snap's own payload, and when it was captured."""
     sn = proto.first(payload, (11,))
@@ -445,9 +490,17 @@ def _snap_extras(payload, d) -> Optional[str]:
     cap = proto.get_int(k, (17, 6))           # equals the Memory's snap_capture_time to the ms when it was saved too
     if cap and 946684800000 < cap < 4102444800000:
         d["captured_ts"] = cap
-    vms = proto.get_int(k, (5, 1, 1, 15))     # video length in ms (equals the cached file's length)
+    # The media record's duration slot and the playback record.  What they mean depends on whether the snap is a photo
+    # or a video, which only its media reference says, so they are read here and interpreted by _playback().
+    vms = proto.get_int(k, (5, 1, 1, 15))
     if vms and 0 < vms < 3_600_000:
-        d["details"]["video_ms"] = vms
+        d["_vms"] = vms
+    pb = proto.first(k, (5, 2))
+    if pb is not None and (pb.children is not None or not pb.raw):
+        pk = pb.children or []
+        ms = proto.get_int(pk, (11,))
+        d["_play"] = {"seconds": proto.get_int(pk, (8,)), "no_limit": proto.first(pk, (6,)) is not None,
+                      "ms": ms if ms and 0 < ms < 3_600_000 else None}
     caps: List[str] = []
     for path in enums.SNAP_CAPTION_PATHS:
         for f in proto.find_all(k, path):
@@ -566,9 +619,10 @@ def parse(ctx) -> Dict:
                     pk = (vals["client_conversation_id"], vals["client_message_id"])
                     recovered_by_pk[pk].append((c, vals))
                 else:
+                    kept = sensitive.scrub(c.table, vals)       # key material is noted with its size, not copied into the case
                     case.db.execute("insert into recovered(db,tbl,status,origin,location,confidence,rowid_,preview,data) values(?,?,?,?,?,?,?,?,?)",
                                     ("databases/arroyo.db", c.table, c.status, c.origin, c.location,
-                                     RecordCarver.confidence(c.origin), c.rowid, _preview(vals), jdump(vals)))
+                                     RecordCarver.confidence(c.origin), c.rowid, _preview(kept), jdump(kept)))
                     cid_ok = isinstance(vals.get("client_conversation_id"), str) and _UUID_RX.match(vals["client_conversation_id"])
                     if c.table == "conversation" and c.status == "deleted" and cid_ok and vals.get("client_conversation_id") not in conv_rows:
                         try:
@@ -586,20 +640,34 @@ def parse(ctx) -> Dict:
                              vals, {"versions": len(versions), "all_locations": locs[:20]}))
                 stats["recovered_deleted"] += 1
             else:
+                # The row of one message is written several times: as SENDING with the phone's own time, as COMMITTED
+                # with the server's number and time, again when it is saved or read.  Copies that say the same words are
+                # the same message in different states: it is listed once, and every copy is named with its state.
                 live_txt = proto.get_text(proto.decode(live_text[pk]) or [], (4, 4, 2, 1))
-                seen = set()
+                by_words: Dict = {}
                 for c, vals in versions:
                     dec_txt = proto.get_text(proto.decode(vals["message_content"]) or [], (4, 4, 2, 1))
-                    sig = (dec_txt, vals.get("is_saved"), vals.get("message_state_type"))
-                    if sig in seen:
-                        continue
-                    seen.add(sig)
                     if dec_txt != live_txt and (dec_txt or live_txt):
-                        msgs.append((c.origin, "earlier-version", RecordCarver.confidence(c.origin),
-                                     "databases/arroyo.db:" + c.location, vals, {"text_changed": True, "live_text": live_txt}))
-                        stats["earlier_text_versions"] += 1
+                        by_words.setdefault(dec_txt, []).append((c, vals))
                     else:
                         stats["superseded_metadata_only"] += 1
+                for dec_txt, copies in by_words.items():
+                    # the copy the server acknowledged stands for the message; among equals, the better origin
+                    copies.sort(key=lambda cv: (cv[1].get("server_message_id") is None, cv[1].get("message_state_type") != "COMMITTED",
+                                                ORIGIN_RANK.get(cv[0].origin, 9), cv[0].location))
+                    c, vals = copies[0]
+                    states, seen_state = [], set()
+                    for c2, v2 in copies:
+                        key = (v2.get("message_state_type"), v2.get("creation_timestamp"), v2.get("server_message_id"), v2.get("is_saved"))
+                        if key not in seen_state:
+                            seen_state.add(key)
+                            states.append({"state": v2.get("message_state_type"), "created_ts": v2.get("creation_timestamp"),
+                                           "server_message_id": v2.get("server_message_id"), "is_saved": v2.get("is_saved"),
+                                           "location": "databases/arroyo.db:" + c2.location, "origin": c2.origin})
+                    msgs.append((c.origin, "earlier-version", RecordCarver.confidence(c.origin), "databases/arroyo.db:" + c.location, vals,
+                                 {"text_changed": True, "live_text": live_txt, "copies": len(copies), "states": states[:20]}))
+                    stats["earlier_text_versions"] += 1
+                    stats["earlier_version_copies"] += len(copies)
 
         # ---- write messages ------------------------------------------------------
         conv_stats = defaultdict(Counter)

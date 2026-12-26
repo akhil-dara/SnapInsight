@@ -19,6 +19,7 @@ temporary copy; raw bytes are read with ``open(..., 'rb')``.
 from __future__ import annotations
 
 import atexit
+import json
 import os
 import pathlib
 import re
@@ -29,9 +30,8 @@ import tempfile
 import threading
 from typing import Dict, List, Optional, Tuple
 
-SECRET_COL = re.compile(r"token|secret|passw|passcode|credential|fidelius.*key|master_?key|hashed|private|"
-                        r"refresh|^auth|accesstokens|^iwek$|beta$|mystique|encrypted_value", re.I)
-SECRET_TABLE = re.compile(r"snaptoken|cookies|fidelius|credential|account_keys", re.I)
+from .. import sensitive
+
 BIG_DB = 200 * 1024 * 1024
 MAX_SRC = 2048
 MAX_PARTS = 16
@@ -52,6 +52,24 @@ def hexdump(data: bytes, base: int, mark: Optional[int] = None) -> List[Dict]:
                     "txt": "".join(chr(b) if 32 <= b < 127 else "." for b in chunk),
                     "mark": mark is not None and base + i <= mark < base + i + 16})
     return out
+
+
+RX_FRAME_NO = re.compile(r"WAL frame (\d+)")
+RX_PAGE_NO = re.compile(r"(?:^|[\s(])page (\d+)")
+
+
+def _page_keys(loc: str) -> set:
+    """The pages a location names, however it is worded: {("frame", n)} for a frame of the write-ahead log and
+    {("page", n)} for the database page it holds or names.  A page counts whichever copy of it is meant, so the
+    same bytes cannot be asked for as a cell, as free space of the page or as a page of the free list."""
+    keys = set()
+    m = RX_FRAME_NO.search(loc or "")
+    if m:
+        keys.add(("frame", int(m.group(1))))
+    m = RX_PAGE_NO.search(loc or "")
+    if m:
+        keys.add(("page", int(m.group(1))))
+    return keys
 
 
 def _ok_page_size(ps: int) -> bool:
@@ -125,7 +143,7 @@ class Resolver:
     def _cell(table: str, col: str, v):
         if v is None:
             return {"v": None}
-        secret = bool(SECRET_COL.search(col) or SECRET_TABLE.search(table))
+        secret = sensitive.is_secret(table, col) or sensitive.looks_secret(v)
         if isinstance(v, (bytes, bytearray, memoryview)):
             b = bytes(v)
             if secret:
@@ -157,13 +175,63 @@ class Resolver:
         return {"how": how, "rows": [[{"col": k, **self._cell(tname, k, r[k])} for k in r.keys()] for r in rows]}
 
     # ------------------------------------------------------------ raw bytes
-    def _bytes(self, full: str, off: int, mark: int, span: int = 320) -> Dict:
+    def _bytes(self, full: str, off: int, mark: int, span: int = 320, rel: str = "", loc: str = "") -> Dict:
         size = os.path.getsize(full)
         start = max(0, (mark - 32) & ~0xF)
         with open(full, "rb") as fh:
             fh.seek(start)
             data = fh.read(min(span, max(0, size - start)))
+        why = self._withheld(rel, loc, data)
+        if why:         # where the bytes are is a finding; what they are is not shown
+            return {"file_size": size, "start": start, "mark": mark, "length": len(data), "withheld": why, "rows": []}
         return {"file_size": size, "start": start, "mark": mark, "rows": hexdump(data, start, mark)}
+
+    def _withheld(self, rel: str, loc: str, data: bytes) -> Optional[str]:
+        """Why the raw bytes at ``loc`` of ``rel`` are not shown, or None when they may be.
+
+        A window of raw bytes shows whatever lies there, whoever asked.  It is not shown when the place is one where
+        a credential was found (the My Eyes Only record, a recovered row of a table that holds keys or tokens: the
+        same page counts, a window is wider than a cell), or when the bytes themselves contain one."""
+        here = _page_keys(loc)
+        try:
+            vault = self.api.q("select hashed_passcode, master_key, master_key_iv, source, locations from vault_records")
+        except sqlite3.Error:
+            vault = []
+        known = []
+        for v in vault:
+            known += [x.encode() for x in (v["hashed_passcode"], v["master_key"], v["master_key_iv"]) if x]
+            places = [v["source"] or ""]
+            try:
+                places += json.loads(v["locations"] or "[]")
+            except ValueError:
+                pass
+            for place in places:
+                # a vault place names its file after the folder ("databases/memories.db-wal: WAL frame 4 ..."):
+                # the database is the same whether the copy is in the file or in its write-ahead log
+                name, _, ploc = (place or "").partition(": ")
+                if here and name.replace("-wal", "").replace("-journal", "") == rel and _page_keys(ploc) & here:
+                    return "This page of the database holds the My Eyes Only record (passcode hash and master key). Open the My Eyes Only page to work with it."
+        if here:
+            near = []
+            for kind, n in here:        # recovered rows that name the same frame or the same page, in any wording
+                pats = [f"WAL frame {n} (%"] if kind == "frame" else [f"%page {n} %", f"%page {n},%"]
+                for pat in pats:
+                    try:
+                        near += self.api.q("select tbl, location, data from recovered where db=? and location like ? limit 400", (rel, pat))
+                    except sqlite3.Error:
+                        pass
+            for r in near:
+                if not (_page_keys(r["location"]) & here):
+                    continue
+                try:
+                    cols = list(json.loads(r["data"] or "{}"))
+                except ValueError:
+                    cols = []
+                if sensitive.holds_secret(r["tbl"], cols):
+                    return f"A recovered row of {r['tbl']} lies on this page, and that table holds credentials or key material."
+        if sensitive.bytes_hold_secret(data, known):
+            return "These bytes contain a credential."
+        return None
 
     def _page_size(self, full: str) -> int:
         with open(full, "rb") as fh:
@@ -255,7 +323,7 @@ class Resolver:
             if wf:
                 out["byte_file_info"] = wf[0]
             if os.path.exists(wal):
-                out["bytes"] = self._bytes(wal, page_off, page_off + cell)
+                out["bytes"] = self._bytes(wal, page_off, page_off + cell, rel=rel, loc=loc)
             out["steps"] += [
                 f"Write-ahead log {wrel}: frame {frame} (0-based) holds a copy of database page {m['page']}.",
                 f"Frame data starts at byte 32 + {frame} × (24 + {ps}) + 24 = {page_off:,}; the record's cell begins {cell} bytes into that page.",
@@ -274,7 +342,7 @@ class Resolver:
             if walhit:
                 fidx, poff = walhit
                 out.update(byte_file=rel + "-wal", abs_offset=poff + cell, frame=fidx)
-                out["bytes"] = self._bytes(full + "-wal", poff, poff + cell)
+                out["bytes"] = self._bytes(full + "-wal", poff, poff + cell, rel=rel, loc=loc)
                 out["steps"] += [
                     f"Page {pg} was read as SQLite would see it: its newest committed copy is WAL frame {fidx} of {rel}-wal.",
                     f"Page data starts at byte {poff:,} of the WAL; the record begins {cell} bytes into the page.",
@@ -282,7 +350,7 @@ class Resolver:
             else:
                 poff = (pg - 1) * ps
                 out.update(byte_file=rel, abs_offset=poff + cell)
-                out["bytes"] = self._bytes(full, poff, poff + cell)
+                out["bytes"] = self._bytes(full, poff, poff + cell, rel=rel, loc=loc)
                 out["steps"] += [f"Page {pg} of {rel}: byte ({pg} − 1) × {ps} = {poff:,}; the record begins {cell} bytes into the page."]
             out["steps"].append({"main database file": "The cell is intact in the database file but is not part of the table as SQLite now reads it (a newer copy of the page in the WAL no longer contains it).",
                                  "freelist page": "The page is on SQLite's freelist: released by a delete and not yet reused.",

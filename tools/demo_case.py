@@ -50,6 +50,13 @@ OLD_FARHAN = {"key": "farhan_old", "display_name": "Farhan Qureshi", "username":
 OLD_FARHAN["id"] = _id(OLD_FARHAN["username"])
 P = {p["key"]: p for p in CAST + [OLD_FARHAN]}
 ADDED = {"farhan": "2026-11-12", "farhan_old": "2024-06-01"}      # when each account became a friend
+# Every friends table also holds the app's own two accounts (a friend link nobody made: no added time) and the
+# accounts the app merely suggested (link type 5).  (user id, username, display name, friend link type)
+SERVICE = [("84ee8839-3911-492d-8b94-72dd80f3713a", "teamsnapchat", "Team Snapchat", 0),
+           ("b42f1f70-5a8b-4c53-8c25-34e7ec9e6781", "myai", "My AI", 0)]
+SUGGESTED = [(_id("suggested:" + u), u, d, 5) for u, d in (
+    ("ishaan.verma", "Ishaan Verma"), ("meher.k", "Meher Kapoor"), ("rohan_dsz", "Rohan D'Souza"), ("ananya.rao", "Ananya Rao"),
+    ("zoya.m", "Zoya Mirza"), ("kunal.b", "Kunal Bose"), ("aditi_n", "Aditi Nair"), ("sahil.g", "Sahil Gill"))]
 PLUS = {"leela"}                                                  # Snapchat+ subscribers
 STREAK = {"leela": 41, "tara": 12, "advait": 7}
 GROUP_TITLE = "Studio 7"
@@ -130,6 +137,15 @@ def _payload(m: Msg) -> bytes:
                            + fl(5, fv(1, md.get("w", 1080)) + fv(2, md.get("h", 1920)))))
         if md.get("captured"):                # the capture time Memories also records, to the millisecond
             inner += fl(17, fv(6, md["captured"]))
+        # How the snap plays (playback record): the playing time in seconds (field 8) or, instead of it, the empty
+        # record that marks no time limit (field 6).  Field 5 is 1 on a video with sound.
+        pick = int(hashlib.sha256(("play:" + str(md.get("name") or m.created)).encode()).hexdigest(), 16)
+        if md.get("kind") == "video":
+            ms = 3000 + pick % 6000
+            inner += fl(5, fl(1, fl(1, fv(15, ms))) + fl(2, fv(5, 1) + (fl(6, b"") if pick % 2 else fv(8, round(ms / 1000)) + fv(11, ms))))
+        else:
+            secs = (3, 10, None, 5, 1, None)[pick % 6]
+            inner += fl(5, fl(2, fv(5, 0) + (fv(8, secs) if secs else fl(6, b""))))
         return fl(11, inner)
     return m.extra_payload
 
@@ -430,6 +446,13 @@ def build_demo_tree(out_dir: str, assets_dir: Optional[str] = None, seed: int = 
         m.execute("insert into Friend values(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                   (i, p["id"], p["username"], i, p["display_name"], link, added, added + 60_000 if added else 0,
                    STREAK.get(p["key"], 0), 0, _bday(p["birthday"]), None, None, 1 if p["key"] in PLUS else 0))
+    row_id = len(CAST) + 1
+    for uid, username, display, link in SERVICE + SUGGESTED:
+        row_id += 1
+        m.execute("insert into CombinedUsername values(?,?,?,'')", (row_id, username, username))
+        m.execute("insert into Friend values(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (row_id, uid, username, row_id, display, link, 0, 0, 0, 0, None, None, None, 0))
+        if link == 5:
+            m.execute("insert into SuggestedFriend(userId, suggestionReason) values(?, ?)", (uid, "3+ mutual friends" if row_id % 2 else "In your contacts"))
     snap_row = 0
     for row, (key, kind, snaps) in enumerate(STORIES, start=1):
         seqs = [ms("2026-" + t.split()[0], t.split()[1]) // 1000 for t, *_ in snaps]
@@ -584,33 +607,130 @@ def _write_calls(app: str, convs: Dict[str, Dict]):
 
 
 # ---------------------------------------------------------------- memories and the places they were taken
-MEMORIES = [  # (name, day, time, lat, lon)
-    ("memory-nandi-hills", "10-06", "06:55", 13.3702, 77.6835),
-    ("memory-studio", "10-02", "09:40", 12.9716, 77.5946),
-    ("memory-marine-drive", "11-15", "19:10", 18.9440, 72.8231),
-    ("memory-launch", "12-10", "18:30", 12.9352, 77.6245),
+MEMORIES = [  # (name, day, time, lat, lon, favourite, photo timer in seconds or None for no limit, cached on the phone)
+    ("memory-nandi-hills", "10-06", "06:55", 13.3702, 77.6835, 1, 5, True),
+    ("memory-studio", "10-02", "09:40", 12.9716, 77.5946, 0, None, True),
+    ("memory-marine-drive", "11-15", "19:10", 18.9440, 72.8231, 1, 10, False),
+    ("memory-launch", "12-10", "18:30", 12.9352, 77.6245, 0, 8, True),
 ]
+# My Eyes Only.  A fictional four-digit passcode, hashed the way the app does it (bcrypt, cost 6), a master key, and
+# three items whose own keys are stored wrapped with the master key and, as the app also does, in the clear.
+VAULT_PASSCODE = "2580"
+VAULT_SALT = b"$2a$06$Dem0CaseSaltDem0CaseSu"      # 22 characters of bcrypt's own alphabet, ending as a salt can
+VAULT_MASTER_KEY = hashlib.sha256(b"demo case: my eyes only master key").digest()
+VAULT_MASTER_IV = hashlib.md5(b"demo case: my eyes only master iv").digest()
+VAULT = [  # (name, day, time, favourite, moved into the vault from an ordinary Memory)
+    ("sketches-unreleased", "11-02", "21:15", 0, False),
+    ("render-unreleased", "11-18", "08:05", 1, False),
+    ("goa-private", "12-03", "22:40", 0, True),
+]
+MEMORY_FILES = "files/file_manager"
+BO = "EgkyAQhIAlAcYAE%3D"                      # the query the app's Memories addresses carry
+
+
+def _object(name: str) -> str:
+    """A 21-character object id, as in the addresses the app stores for Memories."""
+    return base64.urlsafe_b64encode(hashlib.sha256(("object:" + name).encode()).digest())[:21].decode()
+
+
+def _cbc(key: bytes, iv: bytes, data: bytes) -> bytes:
+    return _encrypt({"key": key, "iv": iv}, data)
+
+
+def _picture_size(data: bytes) -> Tuple[int, int]:
+    import struct
+    i = 2
+    while data[:2] == b"\xff\xd8" and i + 9 <= len(data):
+        if data[i] != 0xFF:
+            i += 1
+        elif data[i + 1] in (0xC0, 0xC1, 0xC2):
+            h, w = struct.unpack(">HH", data[i + 5:i + 9])
+            return w, h
+        elif data[i + 1] in (0xD8, 0x01) or 0xD0 <= data[i + 1] <= 0xD7:
+            i += 2
+        else:
+            i += 2 + struct.unpack(">H", data[i + 2:i + 4])[0]
+    return 1080, 1920
 
 
 def _write_memories(app: str, out_dir: str, assets_dir: Optional[str]):
+    import sys as _sys
+    _sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from snapinsight import vault as _vault
+    scratch = os.path.join(out_dir, "_memories")
+    os.makedirs(scratch, exist_ok=True)
+    cdn = os.path.join(out_dir, "demo_cdn")
+    os.makedirs(cdn, exist_ok=True)
+    index_path = os.path.join(cdn, "index.json")
+    index = json.load(open(index_path, encoding="utf-8")) if os.path.exists(index_path) else {}
     c = sqlite3.connect(os.path.join(app, "databases", "memories.db"))
     c.executescript("""create table memories_entry(_id text primary key, is_private integer, title text, source integer, status integer,
                          create_time integer);
                        create table memories_media(_id text primary key, format text, size integer, download_url text);
-                       create table memories_meo_confidential(_id text);
+                       create table memories_meo_confidential(user_id text primary key, hashed_passcode text, master_key text,
+                         master_key_iv text);
                        create table memories_snap(_id text primary key, media_id text, memories_entry_id text, media_type integer,
                          create_time integer, snap_capture_time integer, time_zone_id text, width integer, height integer,
-                         duration real, has_location integer, latitude real, longitude real, media_key text,
-                         encrypted_media_key text);""")
-    for name, day, hhmm, lat, lon in MEMORIES:
+                         duration real, has_location integer, latitude real, longitude real, has_deleted integer, is_favorite integer,
+                         is_infinite_duration integer, copy_from_snap_id text, media_key text, media_iv text,
+                         encrypted_media_key text, encrypted_media_iv text, thumbnail_download_url text, overlay_download_url text);""")
+    b64 = lambda b: base64.b64encode(b).decode()
+    c.execute("insert into memories_meo_confidential values('dummy', ?, ?, ?)",
+              (_vault.hashpw(VAULT_PASSCODE.encode(), VAULT_SALT).decode(), b64(VAULT_MASTER_KEY) + "\n", b64(VAULT_MASTER_IV) + "\n"))
+
+    def put(name, t, private, favourite, timer, lat=None, lon=None, cached=False, deleted=0, copy_of=None, wrapped=False, entry=None,
+            media_of=None):
+        """One saved snap: its record, its stored objects on the stand-in for the servers, and its cached file.
+        ``media_of``: the snap whose stored object this row shares (a copy made by moving a snap into the vault)."""
+        stored = media_of or name
+        m = new_media(stored)
+        data = _asset(assets_dir, m, scratch)
+        w, h = _picture_size(data)
+        eid, sid, mid = entry or _id("entry:" + name), _id("snap:" + name), media_id(stored)
+        if not entry:
+            c.execute("insert into memories_entry values(?,?,?,?,?,?)", (eid, int(private), None, 0, 0, t))
+        body = _cbc(m["key"], m["iv"], data)
+        thumb = _cbc(m["key"], m["iv"], (1).to_bytes(4, "little") + len(data).to_bytes(4, "little") + data)
+        addr = lambda what: f"https://cf-st.sc-cdn.net/h/{_object(stored + ':' + what)}?bo={BO}&uc=28"
+        for what, blob in (("media", body), ("thumbnail", thumb)):
+            fn = _object(stored + ":" + what) + ".bin"
+            with open(os.path.join(cdn, fn), "wb") as fh:
+                fh.write(blob)
+            index[_object(stored + ":" + what)] = fn
+        if not media_of:
+            c.execute("insert into memories_media values(?,?,?,?)", (mid, "image_jpeg", len(body), addr("media")))
+        wk = (b64(_cbc(VAULT_MASTER_KEY, VAULT_MASTER_IV, m["key"])) + "\n", b64(_cbc(VAULT_MASTER_KEY, VAULT_MASTER_IV, m["iv"])) + "\n") if wrapped else (None, None)
+        c.execute("insert into memories_snap values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                  (sid, mid, eid, 0, t, t, "Asia/Kolkata", w, h, float(timer or 0), int(lat is not None), lat, lon, deleted, favourite,
+                   int(timer is None), copy_of, b64(m["key"]), b64(m["iv"]), wk[0], wk[1], addr("thumbnail"), None))
+        if cached:                     # the app keeps what was opened lately readable on the phone, under a name of its own
+            d = os.path.join(app, *MEMORY_FILES.split("/"), "memories_media")
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, hashlib.md5(("memories file:" + name).encode()).hexdigest().upper() + ".media.0"), "wb") as fh:
+                fh.write(data)
+        return sid, eid
+
+    for name, day, hhmm, lat, lon, fav, timer, cached in MEMORIES:
+        put(name, ms("2026-" + day, hhmm), False, fav, timer, lat, lon, cached)
+    for name, day, hhmm, fav, moved in VAULT:
         t = ms("2026-" + day, hhmm)
-        eid, sid, mid = _id("entry:" + name), _id("snap:" + name), media_id(name)
-        c.execute("insert into memories_entry values(?,?,?,?,?,?)", (eid, 0, None, 0, 0, t))
-        c.execute("insert into memories_media values(?,?,?,?)", (mid, "image/jpeg", 250_000, None))
-        c.execute("insert into memories_snap values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                  (sid, mid, eid, 0, t, t, "Asia/Kolkata", 1080, 1920, 0, 1, lat, lon, None, None))
+        if moved:                      # the app copies the snap into the vault and keeps the original row, marked deleted
+            eid = _id("entry:" + name)
+            c.execute("insert into memories_entry values(?,?,?,?,?,?)", (eid, 1, None, 0, 0, t))
+            orig, _ = put(name + "-original", t, True, 0, 5, deleted=1, entry=eid)
+            put(name, t, True, fav, 5, copy_of=orig, wrapped=True, entry=eid, cached=True, media_of=name + "-original")
+        else:
+            put(name, t, True, fav, None, wrapped=True)
+    # a cached file the records cannot place: an edit the app wrote out and never uploaded
+    d = os.path.join(app, *MEMORY_FILES.split("/"), "memories_media")
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, hashlib.md5(b"memories file: unplaced").hexdigest().upper() + ".media.0"), "wb") as fh:
+        fh.write(_asset(assets_dir, new_media("memory-unplaced-edit"), scratch) + b"\x00" * 37)
     c.commit()
     c.close()
+    with open(index_path, "w", encoding="utf-8") as fh:
+        json.dump(index, fh, indent=1)
+    shutil.rmtree(scratch, ignore_errors=True)
 
 
 # ---------------------------------------------------------------- My Selfie and Cameos (AI features)

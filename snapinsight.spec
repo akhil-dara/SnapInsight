@@ -19,6 +19,7 @@ datas = collect_data_files("snapinsight", excludes=["**/__pycache__/**"])
 hidden = collect_submodules("snapinsight") + [
     "PySide6.QtWebEngineWidgets", "PySide6.QtWebEngineCore", "PySide6.QtWebChannel", "PySide6.QtNetwork",
     "PySide6.QtPrintSupport", "PySide6.QtSvg", "PySide6.QtMultimedia", "PySide6.QtMultimediaWidgets",
+    "bcrypt",       # the fast engine of the My Eyes Only passcode search (imported only when a search runs)
 ]
 
 # Python bindings the application never imports (Qt's own DLLs that WebEngine needs are still collected)

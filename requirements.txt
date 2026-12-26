@@ -2,3 +2,4 @@
 PySide6>=6.6        # desktop application (python snapinsight.py)
 Pillow>=13.0        # thumbnails for cached media (optional; images are shown full size without it); 13.0 fixes decoder flaws
 cryptography>=50.0  # optional: faster AES for server media recovery (a pure-Python fallback is built in)
+bcrypt>=5.0         # optional: fast passcode search for My Eyes Only (a pure-Python fallback is built in)

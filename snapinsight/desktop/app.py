@@ -297,7 +297,8 @@ class NewCaseDialog(QDialog):
                 z.clicked.connect(self._browse_archive)
                 row.addWidget(z)
             form.addRow(label, row)
-        self.deep = QCheckBox("Also search very large databases (over 100 MB) for deleted rows. Slower.")
+        self.deep = QCheckBox("Also search very large databases (over 100 MB) and downloaded content "
+                              "(publisher stories, Discover cards, lens lists) for deleted rows. Slower.")
         self.norec = QCheckBox("Skip deleted-record recovery (fastest; recovered messages and calls will be missing)")
         self.archhash = QCheckBox("Also hash the whole archive (SHA-256). Runs alongside the analysis, once per case. "
                                   "The extracted Snapchat files are always hashed.")
@@ -780,6 +781,10 @@ class MainWindow(QMainWindow):
             return
         api, self.bridge.api = self.bridge.api, None
         if api is not None:
+            try:
+                api.stop_vault_search(20)       # a passcode search ends with the case, and logs where it stopped
+            except Exception:
+                pass
             try:
                 api.prov.close()
             except Exception:

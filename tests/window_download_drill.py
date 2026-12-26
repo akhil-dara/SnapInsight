@@ -20,6 +20,7 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 from snapinsight import remote  # noqa: E402
 from snapinsight.desktop import app as desk  # noqa: E402
 from test_remote_job import TIMEOUT, StandIn  # noqa: E402
+from tests_support_window import leave  # noqa: E402
 
 servers = StandIn(os.path.join(CASE, "case.snapinsight.db"))
 remote.Connections = servers
@@ -61,7 +62,7 @@ def until(code, seconds=25):
         wait(120)
     print(json.dumps({"gave up waiting for": code, "seen": seen, "card": js(CARD), "console": w.console_errors[:5],
                       "job": w.bridge.api._job}, default=str))
-    os._exit(3)
+    leave(3)
 
 
 CARD = "(() => { const e = document.querySelector('.jobpill'); return e ? e.innerText.replace(/\\s+/g, ' ') : ''; })()"
@@ -145,5 +146,4 @@ seen["running after close"] = bool(api._job["running"])
 seen["start page after closing the case"] = w.stack.currentWidget() is w.welcome
 seen["console errors"] = w.console_errors[:5]
 print(json.dumps(seen, ensure_ascii=True))
-sys.stdout.flush()
-os._exit(0)
+leave()

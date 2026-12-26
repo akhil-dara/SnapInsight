@@ -4,8 +4,8 @@
 
 # SnapInsight: Snapchat forensics for Android
 
-Chats, snaps, calls, people, media, Memories, stories and places · deleted messages rebuilt from the bytes ·
-every value traced to the file, row or byte offset it came from
+Chats, snaps, calls, people, media, Memories, My Eyes Only, stories and places · deleted messages rebuilt from
+the bytes · every value traced to the file, row or byte offset it came from
 
 [![CI](https://github.com/akhil-dara/SnapInsight/actions/workflows/ci.yml/badge.svg)](https://github.com/akhil-dara/SnapInsight/actions/workflows/ci.yml)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
@@ -21,8 +21,8 @@ every value traced to the file, row or byte offset it came from
 
 SnapInsight is a free, open-source tool for examining Snapchat data acquired from Android phones. It reads the
 databases the app keeps on the phone, such as `arroyo.db` (messages) and `main.db` (friends), shows each
-conversation with who opened, saved and replayed what, recovers deleted messages, and writes HTML and PDF reports.
-It works offline.
+conversation with who opened, saved and replayed what, recovers deleted messages, reads the My Eyes Only vault
+(its passcode included), and writes HTML and PDF reports. It works offline.
 
 > [!NOTE]
 > SnapInsight analyses an existing acquisition; it does not extract data from a device. Input is the
@@ -105,6 +105,25 @@ no network port.
 
 </td>
 </tr>
+<tr>
+<td valign="top">
+
+**My Eyes Only.** The vault's record is found in its table, in earlier copies of it and in released space. A
+four-digit passcode is recovered on the examiner's computer in seconds (with the `bcrypt` package, which the
+Windows release includes; the built-in fallback needs up to an hour); the stored hash can be saved for
+password-recovery software when a passphrase was used. Each item's key is unwrapped with the master key, and
+items are fetched from the servers and decrypted. Secrets stay masked until the examiner asks for one.
+
+</td>
+<td valign="top">
+
+**Validated beyond its own tests.** Checked on real data and on a public reference image with a documented
+activity diary: deliberately deleted messages recovered with their text and times, the documented vault
+passcode found, files decrypted from the servers compared with the account's official data export.
+See [Validation](#validation).
+
+</td>
+</tr>
 </table>
 
 ## What it reads
@@ -114,7 +133,7 @@ no network port.
 | Chats, snaps, reactions, saves, replays | `databases/arroyo.db` |
 | Friends, usernames, streaks, stories | `databases/main.db` |
 | Cached photos, videos and voice notes | `files/native_content_manager`, indexed by `cache_controller.db` |
-| Memories | `databases/memories.db`, `files/file_manager` |
+| Memories and My Eyes Only (record, keys, items) | `databases/memories.db`, `files/file_manager` |
 | Calls | `CallLog.db` |
 | Places and Snap Map | `files/mbgl-offline.db`, `databases/feature`, positions stored with snaps and Memories |
 | Account, sign-ins, settings | `databases/core.db`, `shared_prefs/*.xml` |
@@ -122,21 +141,25 @@ no network port.
 | Discover and Spotlight | `databases/simple_db_helper.db` |
 
 Deleted rows are looked for in every database: free pages, unused space inside pages and the write-ahead log
-(`-wal`).
+(`-wal`). Recovered rows are listed by what they hold, the account holder's data first; the tables of content the
+app merely downloaded (publisher stories, Discover cards, lens lists) are searched with `--deep`.
 
 ## A tour
 
 ### The case at a glance
 
-Account owner, evidence seal, live and recovered totals by artifact type, most active conversations, and
+Account holder, evidence seal, live and recovered totals by artifact type, most active conversations, and
 activity by day, weekday and hour.
 
-<img src="assets/screenshots/01-dashboard.webp" alt="SnapInsight dashboard: account owner, evidence seal, live and recovered message totals" width="100%">
+<img src="assets/screenshots/01-dashboard.webp" alt="SnapInsight dashboard: account holder, evidence seal, live and recovered message totals" width="100%">
 
 ### Deleted messages, rebuilt and traced to the byte
 
 Recovered messages are placed in their original conversation and marked **RECOVERED**. The record states the
 source (WAL frame, prior page image, free space), completeness and confidence; *Trace* opens the underlying bytes.
+A deleted message whose row passed through several states (sending, sent, deleted) is one recovered message, with
+every copy named. A snap shows the timer its sender set (1 to 10 seconds, or no limit) or, for a video, its length
+and whether it loops.
 
 <img src="assets/screenshots/03-recovered-trace.webp" alt="Trace panel: a deleted Snapchat message in arroyo.db with its page, byte offset and hex dump" width="100%">
 
@@ -180,23 +203,42 @@ supporting evidence listed. Streak records show start, expiry and restoration.
 
 ### Bitmoji, My Selfie and Cameos
 
-My Selfie image and segmentation mask, selfie history, Cameos rendered with the owner's face (playable from
-cached frames), Bitmoji renders and the My AI conversation.
+My Selfie image and segmentation mask, selfie history, Cameos rendered with the account holder's face (playable
+from cached frames), Bitmoji renders and the My AI conversation.
 
 <img src="assets/screenshots/10-bitmoji-ai.webp" alt="My Selfie photo, its mask and the Cameos made from it" width="100%">
 
 ### Memories, trips and versions
 
-Memories are shown with local time, coordinates, offline place names and the conversations the same capture
-was sent to (matched on identical capture time). Periods away from home are derived from the owner's own
-location records; the Account page lists device model, Android release and Snapchat version history.
+Memories are shown with local time, coordinates, offline place names, favourites, the stored viewing time of each
+photo, and the conversations the same capture was sent to (matched on identical capture time). Every Memory can be
+fetched from Snapchat's servers and decrypted with the key in its record. A Memories file cached on the phone is
+tied to its record by the size of the stored object, its kind and its picture size, marked as an inference; a copy
+fetched from the servers with the same SHA-256 makes it a fact. Periods away from home are derived from the
+account holder's own location records; the Account page lists device model, Android release and Snapchat version
+history.
+
+<img src="assets/screenshots/19-memories.webp" alt="Memories page: saved snaps with place, viewing time, favourites, My Eyes Only and server copies" width="100%">
+
+### My Eyes Only
+
+The vault's record with where each copy lies (table, write-ahead log, released space, older preferences), the
+bcrypt cost, and the state of the passcode. **Find the passcode** tries every four-digit code on the examiner's computer, likely
+codes first; a passcode the examiner was given can be checked; a list of candidates can be tried; the hash can be
+saved for password-recovery software. The passcode protects the app's screen only: the master key lies beside the
+hash, so every item's key is unwrapped and compared with the copy the app kept in the clear, and the items are
+fetched from the servers and decrypted whether or not the passcode is known. The hash, the keys and a recovered
+passcode are masked until asked for, and each reveal, search and export is written to the custody log, which
+never holds the value or where among the candidates it was found.
+
+<img src="assets/screenshots/18-my-eyes-only.webp" alt="My Eyes Only page: vault record, passcode found by search, masked hash and keys, vault items" width="100%">
 
 ### Calls, stories, places, calendar and timeline
 
 <table>
 <tr>
 <td width="50%"><img src="assets/screenshots/11-calls.webp" alt="Snapchat call log with direction, outcome and duration"><br><sub><b>Calls</b>: direction, outcome and duration, including calls recovered from the call log's write-ahead file.</sub></td>
-<td width="50%"><img src="assets/screenshots/12-stories.webp" alt="Snapchat stories with their owners and cached snaps"><br><sub><b>Stories</b>: who the owner's stories go to and who is excluded, and stories cached on the phone.</sub></td>
+<td width="50%"><img src="assets/screenshots/12-stories.webp" alt="Snapchat stories with who posted them and the snaps cached for each"><br><sub><b>Stories</b>: who the account holder's stories go to and who is excluded, their own posts with view counts, and stories cached on the phone.</sub></td>
 </tr>
 <tr>
 <td><img src="assets/screenshots/13-places.webp" alt="Places from Snapchat data with coordinates and offline town names"><br><sub><b>Places</b>: every coordinate grouped and named offline; people who were at the same place together; KML, GeoJSON and CSV export.</sub></td>
@@ -220,23 +262,24 @@ Snapchat's own columns, parser log, per-file hashes and the chain of custody.
 
 | Area | Page | What it shows |
 |---|---|---|
-| Case | Dashboard | owner, evidence seal, totals, message types with the recovered share, most active conversations, activity by day, weekday × hour and month |
-| | Account & settings | the owner's identity (name, username, date of birth, email, phone, country), two-factor state, sign-in times, Ghost Mode, Quick Add, story audience, public-profile and My Selfie settings, each with its source |
+| Case | Dashboard | account holder, evidence seal, totals, message types with the recovered share, most active conversations, activity by day, weekday × hour and month |
+| | Account & settings | the account holder's identity (name, username, date of birth, email, phone, country), two-factor state, sign-in times, Ghost Mode, Quick Add, story audience, public-profile and My Selfie settings, each with its source |
 | | Tagged items | messages and people the examiner tagged, with notes |
 | | Evidence & integrity | seal, custody chain with verification, coverage, decoding compared with Snapchat's own columns, parser log, every hashed file |
-| Communications | Chats | conversations as the owner saw them; who opened, saved, replayed and saw each message; in-place filters; recovered messages hatched and stamped; a forensic record per message |
+| Communications | Chats | conversations as the account holder saw them; who opened, saved, replayed and saw each message; snap timers; in-place filters; recovered messages hatched and stamped; a forensic record per message |
 | | Groups | members, creator, who posted without being a listed member, group stories |
-| | People | everyone the device knew, with profile pictures, relationship, birthday and mutual-connection markers |
+| | People | the friends someone added first; Snapchat's own two accounts and the accounts it merely suggested each in their own list; profile pictures, relationship, birthday and mutual-connection markers |
 | | Person profile | identity, Snap score, streaks, star sign, calls, connections, pictures, dated facts, conversations, media, places, stories, badges, how the person entered the case, and every stored field with its source |
 | | Calls | voice and video calls with direction, outcome and duration, including calls recovered from the log |
 | | Calendar | a year strip and a month grid with message, call and recovered counts per day |
 | | Timeline | messages and every other dated artifact, with text, source, date and recovered filters |
-| Content | Media, Links, Memories, Stories, Places | cached media with attribution and where each item was shared; links by site and sender; saved snaps with locations; story audiences; places named offline and exported as KML, GeoJSON or CSV |
+| Content | Media, Links, Memories, Stories, Places | cached media with attribution and where each item was shared; links by site and sender; saved snaps with locations, favourites, timers and their cached files; story audiences and own posts; places named offline and exported as KML, GeoJSON or CSV |
+| | My Eyes Only | the vault record and every earlier copy, passcode search and check, hash export, item keys, items fetched and decrypted |
 | | Bitmoji & AI | My Selfie and its mask, earlier selfies, Cameos, Bitmoji renders and IDs, the My AI chat |
 | Forensics | Deleted & traces | recovered messages by type and origin, numbering gaps per conversation, conversations known only from traces, replies and notifications that point at missing messages |
 | | Message lists | saved, screenshots, "deleted a chat" notices, captions, place stickers, lenses, reactions, replies, replays, shares, links, recovered and located messages |
 | | Media recovery | media on the device or referenced only, per conversation; server recovery |
-| | Recovered records | rows recovered from every other database |
+| | Recovered records | rows recovered from every other database, grouped: account data, app state, content catalogue; credentials masked |
 | | All artifacts | every parsed table, sortable and searchable, with CSV export |
 
 Every list loads more rows as you scroll and shares one filter row (text, type, person or conversation, live
@@ -287,22 +330,32 @@ python snapinsight.py verify <case-folder>
 python snapinsight.py report <case-folder>
 python snapinsight.py export <case-folder> --tz +05:30 --zip
 python snapinsight.py ingest <evidence> --case <case> --stages people,calls
+python snapinsight.py ingest <evidence> --case <case> --deep      # also large databases and downloaded-content tables
+python snapinsight.py vault <case-folder>                         # My Eyes Only: records, items, passcode state
+python snapinsight.py vault <case-folder> --search --show         # try every four-digit code; print what is found
+python snapinsight.py vault <case-folder> --export-hash vault.txt # the stored hash, for password-recovery software
 python snapinsight.py refresh <case-folder>          # a case made with an older version: apply newer decoding
 python snapinsight.py serve <case-folder>
 ```
 
 ## Recovering media from Snapchat's servers
 
-Optional; the only network-dependent feature. Available from **Media recovery**, per conversation, or:
+Optional; the only network-dependent feature. Available from **Media recovery**, per conversation, from
+**My Eyes Only** for the items of the vault, or:
 
 ```bash
 python snapinsight.py fetch-media <case-folder> --scope deleted --limit 200 --i-understand-this-contacts-snapchat-servers
+python snapinsight.py fetch-media <case-folder> --scope vault --limit 0 --i-understand-this-contacts-snapchat-servers
 ```
 
 Requests are unauthenticated HTTPS GETs to `*.sc-cdn.net` only; no account, cookie or token is used and no
 read receipt is generated. The examiner's IP address is visible to the CDN. Files are written to
 `<case>/remote_media` and logged in the custody chain. The server `Last-Modified` header is reported with its
 interpretation. Use only where legally authorised.
+
+Memories and My Eyes Only items are fetched the same way: the record of each saved snap stores the address of its
+object, and its key (for a vault item, wrapped with the master key that lies beside the passcode hash). Only the
+right key turns the server's copy into a readable picture or video, so a decrypted file proves both.
 
 A run waits out a lost connection, asks again for items that got no answer, and can be stopped and continued. A
 card on every page shows its progress and how it ended; an item counts as "no longer on the servers" only when
@@ -315,7 +368,7 @@ deleted content, server-recovered media, transcripts and the custody log. A per-
 
 **Export package:** a self-contained, offline HTML exhibit (folder or zip):
 
-- `index.html`: owner, evidence seal, export time, time-zone statement, filters and conversation index
+- `index.html`: account holder, evidence seal, export time, time-zone statement, filters and conversation index
 - one page per conversation with open/save/replay events, recovered records and their sources, and a per-message
   record (both time zones, message numbers, source location, media hashes)
 - `people.html`, `calls.html`, `media.html`, `integrity.html`
@@ -351,7 +404,9 @@ flowchart LR
   byte-identical after import and after every view is exercised.
 - Intake hashes each file, seals the folder and starts a hash-chained custody log mirrored to an anchor file.
   `verify` re-hashes the evidence and validates the seal, the chain and the anchor.
-- Credentials found in evidence are masked in all views and reports.
+- Credentials and key material found in evidence (session tokens, media keys, the vault's hash and master key) are
+  masked in all views and reports, recorded with their size instead of copied into recovered-row lists, and never
+  shown as raw bytes. The My Eyes Only page reveals one value at a time on request, and logs it.
 - Examiner tags and notes are stored with the case, never in the evidence.
 - Optional `serve` mode binds to 127.0.0.1 and requires a per-launch secret.
 
@@ -365,11 +420,44 @@ on the evidence being examined:
 
 | Question | Answered by | When |
 |---|---|---|
-| Is each message decoded correctly? | **Snapchat's own columns.** Snapchat stores a message as one encoded block and fills columns of the same row from it: sender, type, times, saved, seen by the owner, replies, media lists, parts of a recording. The table's own definition says what they mean. SnapInsight decodes the block itself and compares the two for every message, likewise for calls and cached files. | Every import. Counts and every difference are in *Evidence & integrity* and in the report |
+| Is each message decoded correctly? | **Snapchat's own columns.** Snapchat stores a message as one encoded block and fills columns of the same row from it: sender, type, times, saved, seen by the account holder, replies, media lists, parts of a recording. The table's own definition says what they mean. SnapInsight decodes the block itself and compares the two for every message, likewise for calls and cached files. | Every import. Counts and every difference are in *Evidence & integrity* and in the report |
 | Does other software read the same? | **SQLite and Google's protobuf library.** `tools/verify_decoding.py` reads every message again with those two and no SnapInsight code, and compares sender, time, text, captions, who saw, saved, released and replayed it, reactions, media IDs and media keys with the case. | On any case, by anyone |
 | Is a recovered record really there? | **The bytes of the file.** `tools/verify_carving.py` looks up each recovered message at the page and offset stated for it. | On any case, by anyone |
 | Is a downloaded file the right one? | **Its key.** Only the key stored in the message turns the server's copy into a readable photo, video or voice note; where the phone still holds the file, the two are compared. | Every download |
 | Is the evidence unchanged? | **SHA-256** of every file, the folder seal and the custody chain. | `verify` |
+
+### Checked on a public reference image
+
+[Joshua Hickman's public Android 14 image](https://thebinaryhick.blog/public_images/) (Google Pixel 7a, Snapchat
+12.70 updated to 13.0, hosted by Digital Corpora) is published with a diary of what was done on the phone and when.
+Anyone can download it and repeat this. The Snapchat folder of that image imports in 20 seconds.
+
+| The diary says | SnapInsight shows |
+|---|---|
+| A message sent at 17:18 and deleted two minutes later | Recovered with its text, sent 21:18:23 UTC (17:18 local). Three copies of its row in two states, listed as one message |
+| A message received at 17:22 and deleted by its sender | Recovered with its text, 21:22:31 UTC |
+| The rest of the chat (21 messages still on the phone) | All decoded; 190 comparisons with Snapchat's own columns, none differs |
+| A heart reaction | The built-in heart reaction, on the message it was given to |
+| A friend added at 11:58 | Added 15:58:29 UTC (11:58 local) |
+| A picture posted to the story at 17:34 | Own story post at 21:34:13 UTC, on the timeline |
+| My Eyes Only set up, a picture moved into it, passcode 1149 | The search finds the passcode, and it is the documented one. The item's key unwrapped with the master key and equal to the copy the app kept. The picture cached on the phone tied to its record |
+
+### Checked on real data
+
+Three full file-system acquisitions of a real account in long use (the largest: 13,059 files, 3.5 GB, imported in
+87 seconds), with that account's official data exports from Snapchat for comparison. The data is not published;
+the counts are.
+
+| Check | Result |
+|---|---|
+| Decoding against Snapchat's own columns | 8,282 messages, 78,176 comparisons: none differs. Calls: 117 comparisons, none differs. Cached file types: 143 of 145 agree, and the two that differ are listed |
+| Deleted messages | 4,556 recovered (1,927 high, 2,187 medium and 442 low confidence), each with its page and byte offset |
+| Media fetched from the servers | 4,228 items asked for: 2,811 fetched and decrypted, 1,417 no longer on the servers, none failed. Of 201 the phone still held, 199 are the same bytes (two videos differ) |
+| Memories against the official exports | Every Memories file in the two exports (603 and 634 files) belongs to a record of the case. 60 Memories were fetched from the servers and decrypted: all 60 are byte-identical to the export's files |
+| My Eyes Only | Four-digit passcode found by the search. 16 of 16 item keys unwrapped and equal to the app's own copies. All 31 stored objects of the 16 items fetched and decrypted |
+| A changed passcode | After the passcode was changed to a passphrase, the search reported the record in use as "not a four-digit passcode". The replaced record was still found in the database file and its four-digit passcode recovered. All 16 item keys unwrapped as before |
+| Cached Memories files | 148 of 187 tied to exactly one record. Every link that could be checked against an independent copy was right: 5 of 5 against the export's files, 4 of 4 against server copies with the same SHA-256 |
+| Snap timers | 8,019 photo snaps: 598 carry a timer of 1 to 10 seconds and 7,415 the no-limit mark. 3,444 video snaps: 3,106 marked to repeat, 204 to play once, 134 with a setting that is not decoded and is given no reading. Where the same capture is also a Memory, 102 of 103 timed photos hold the same seconds there, and 280 of the 281 photos the Memory marks as having no limit carry the mark |
 
 **Before relying on a result**, look at *Evidence & integrity* for comparisons that differ, confirm decisive
 findings with a second method (*Trace* gives the file, row or byte offset, a query for any SQLite viewer and the
@@ -389,8 +477,18 @@ wrong. That guards the code against mistakes; it is not an error rate for a part
 - Follower counts, public-profile posts and chat appearance settings were not found in a decodable store.
 - Mutual friends are stored only as markers (e.g. "3+ mutual friends").
 - Screenshot notices record who and when, not the captured content.
-- Cached Memories media files are not yet linked to individual Memories records.
-- Databases over 100 MB are carved only with `--deep`.
+- A Memories file cached on the phone is tied to its record by the stored object's size, kind and picture size.
+  That is an inference and is shown as one, until a copy fetched from the servers with the same SHA-256 confirms
+  it. A file that fits several records, or none, is listed without a link. Cached thumbnails and overlays are
+  linked only by such a confirmation.
+- A My Eyes Only passphrase (16 characters or more) cannot be searched exhaustively. Check one that was given,
+  try a list, or save the hash for password-recovery software. The items are decrypted without it.
+- A photo's timer and its no-limit mark are read from the snap record. That a video repeats or plays once is an
+  inference from the same two fields, and a newer playback setting on some videos is not decoded: those are
+  shown with their length only. A Memory's 3-second value is shown as the app's default, not as a chosen timer.
+- Built-in reactions other than the heart are shown by their type number.
+- Databases over 100 MB, and the tables of content the app merely downloaded (publisher stories, Discover cards,
+  lens lists), are searched for deleted rows only with `--deep`.
 - Server recovery depends on the object still being held by Snapchat.
 
 ## For developers
@@ -462,12 +560,16 @@ If SnapInsight is useful in your work, you can support its development through
 
 ## Acknowledgements and legal
 
+- Reference image: the public Android 14 image by Joshua Hickman
+  ([The Binary Hick, Public Images](https://thebinaryhick.blog/public_images/)), hosted by Digital Corpora. Its
+  documented record of what was done on the phone is what the results above are checked against.
 - Place names: [GeoNames](https://www.geonames.org) (CC BY 4.0), bundled offline; see
   [snapinsight/data/GEONAMES.md](snapinsight/data/GEONAMES.md).
 - Related project: [SQLite GUI Analyzer](https://github.com/akhil-dara/sqlite-gui-analyzer), a SQLite viewer and
   forensic analyzer. SnapInsight's index, rollback-journal and freeblock reconstruction build on its techniques.
-- Built with [Qt for Python (PySide6)](https://doc.qt.io/qtforpython-6/) (LGPL-3.0), [Pillow](https://python-pillow.org)
-  and [cryptography](https://cryptography.io); notices ship in `THIRD-PARTY-LICENSES.txt`.
+- Built with [Qt for Python (PySide6)](https://doc.qt.io/qtforpython-6/) (LGPL-3.0), [Pillow](https://python-pillow.org),
+  [cryptography](https://cryptography.io) and [bcrypt](https://github.com/pyca/bcrypt); notices ship in
+  `THIRD-PARTY-LICENSES.txt`.
 
 SnapInsight is an independent project, not affiliated with or endorsed by Snap Inc. Snapchat and Bitmoji are
 trademarks of Snap Inc. Use only on data you are legally authorised to examine.

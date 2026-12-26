@@ -5,8 +5,11 @@ measures in the rendered page what makes an examiner stumble:
 
   error        script errors, a page that fails to load, an empty page, values squeezed to a few characters,
                text cut off with no way to read it, the page scrolling sideways, controls without a name
-  warning      table cells one or two words wide, tiny text, images without a text alternative, low contrast,
-               a filter bar wrapping onto more than three rows, controls smaller than 24 px
+  warning      table cells one or two words wide, tiny text, images without a text alternative,
+               a filter bar wrapping onto more than three rows
+  WCAG 2.2     used as design rules, all at error level: text contrast under 4.5 to 1 (3 to 1 for large text, 1.4.3);
+               a target under 24 by 24 px without room around it (2.5.8); a control that shows no focus (2.4.7) or is
+               hidden behind a sticky bar when it has the focus (2.4.11)
 
 Usage:  python tools/ux_audit.py <case folder> [--routes a,b,c] [--widths 1920x1080,1366x768,1100x760] [--out report.json] [--shots folder]
 Exit code 1 when any error-level finding remains.
@@ -23,7 +26,7 @@ sys.path.insert(0, ROOT)
 
 DEFAULT_ROUTES = ["overview", "account", "chats", "@chat", "groups", "people", "@person", "calls", "calendar", "@calendar-day",
                   "timeline", "media", "links", "memories", "stories", "ai", "map", "traces", "list/saved", "list/unopened", "list/captures",
-                  "recovery", "recovered", "artifacts", "@artifact", "evidence", "tagged"]
+                  "vault", "recovery", "recovered", "artifacts", "@artifact", "evidence", "tagged"]
 
 PROBE = r"""
 (() => { try { return JSON.stringify((() => {
@@ -66,7 +69,6 @@ PROBE = r"""
     if (!name(e) && !e.querySelector('img[alt]:not([alt=""])')) add('errors', 'control-without-name', e);
     // a checkbox or radio inside its label is clicked through the whole label, so the label is the target
     const r = ((e.type === 'checkbox' || e.type === 'radio') && e.closest('label') ? e.closest('label') : e).getBoundingClientRect();
-    if ((r.width < 20 || r.height < 18) && !e.closest('.alsoin') && e.tagName !== 'A') add('warnings', 'small-target', e, { size: Math.round(r.width) + 'x' + Math.round(r.height) });
   }
   // tables: cells crushed to a word or two
   for (const td of main.querySelectorAll('table.t td')) {
@@ -98,12 +100,63 @@ PROBE = r"""
     const L1 = lum(cs.color), L2 = lum(bgOf(e));
     if (L1 !== null && L2 !== null) {
       const ratio = (Math.max(L1, L2) + 0.05) / (Math.min(L1, L2) + 0.05);
-      const large = fs >= 18 || (fs >= 14 && parseInt(cs.fontWeight) >= 700);
-      if (ratio < (large ? 3 : 4.5) && parseFloat(cs.opacity) > 0.5) add('warnings', 'low-contrast', e, { ratio: Math.round(ratio * 100) / 100 });
+      // WCAG 2.2, 1.4.3 Contrast (Minimum): 4.5 to 1, or 3 to 1 for large text
+      const large = fs >= 24 || (fs >= 18.66 && parseInt(cs.fontWeight) >= 700);
+      if (ratio < (large ? 3 : 4.5) && parseFloat(cs.opacity) > 0.5) add('errors', 'contrast-under-4.5', e, { ratio: Math.round(ratio * 100) / 100 });
     }
   }
   for (const img of main.querySelectorAll('img')) if (vis(img) && !img.hasAttribute('alt')) add('warnings', 'image-without-alt', img);
   out.stats.text_checked = n;
+  // ---- WCAG 2.2 rules, used here as design rules -------------------------------------------------------------
+  // 2.5.8 Target Size (Minimum): a target is 24 by 24 CSS px, or has room around it: a 24 px circle centred on it
+  // touches no other target (and no other small target's circle).  A link inside a sentence is exempt.
+  const inView = r => r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth;
+  const box = e => ((e.type === 'checkbox' || e.type === 'radio') && e.closest('label') ? e.closest('label') : e).getBoundingClientRect();
+  const inSentence = e => e.tagName === 'A' && getComputedStyle(e).display.startsWith('inline')
+    && [...e.parentElement.childNodes].some(c => c.nodeType === 3 && c.textContent.trim().length > 1);
+  const targets = [...document.querySelectorAll('button, a[href], [role=button], [role=tab], input:not([type=hidden]), select, summary, [tabindex]:not([tabindex="-1"])')]
+    .filter(e => vis(e) && !e.disabled && !e.closest('.dd-native')).map(e => ({ e, r: box(e) })).filter(t => inView(t.r));
+  for (const t of targets) {
+    const { e, r } = t;
+    if ((r.width >= 23.5 && r.height >= 23.5) || inSentence(e)) continue;
+    const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+    let near = null;
+    for (const o of targets) {
+      if (o === t || o.e.contains(e) || e.contains(o.e)) continue;
+      const small = o.r.width < 23.5 || o.r.height < 23.5;
+      const d = small ? Math.hypot(o.r.left + o.r.width / 2 - cx, o.r.top + o.r.height / 2 - cy)
+        : Math.hypot(Math.max(o.r.left - cx, 0, cx - o.r.right), Math.max(o.r.top - cy, 0, cy - o.r.bottom));
+      if (d < (small ? 24 : 12)) { near = o.e; break; }
+    }
+    if (near) add('errors', 'target-under-24px', e, { size: Math.round(r.width) + 'x' + Math.round(r.height), crowds: where(near) });
+  }
+  out.stats.targets_checked = targets.length;
+  // 2.4.7 Focus Visible and 2.4.11 Focus Not Obscured (Minimum): a control that takes the focus shows it, and is not
+  // wholly hidden behind a sticky bar or a panel when it has it.
+  const look = e => { const c = getComputedStyle(e); return [c.outlineStyle !== 'none' && parseFloat(c.outlineWidth) >= 1 ? c.outlineWidth + c.outlineColor : '', c.boxShadow, c.borderColor, c.backgroundColor, c.color, c.textDecorationLine].join('|'); };
+  const had = document.activeElement, sx = [...document.querySelectorAll('*')].filter(x => x.scrollTop || x.scrollLeft).map(x => [x, x.scrollTop, x.scrollLeft]);
+  let focused = 0;
+  for (const { e } of targets) {
+    if (focused >= 80) break;
+    if (e.tabIndex < 0) continue;
+    const kids = [...e.querySelectorAll('*')].slice(0, 12), wraps = [e.parentElement, e.parentElement && e.parentElement.parentElement].filter(Boolean);
+    const before = [e, ...kids, ...wraps].map(look);
+    e.focus();
+    if (document.activeElement !== e) continue;
+    focused++;
+    const after = [e, ...kids, ...wraps].map(look);
+    if (before.every((v, i) => v === after[i])) add('errors', 'focus-not-visible', e);
+    const r = e.getBoundingClientRect();
+    if (r.width && r.height && inView(r)) {
+      const pts = [[r.left + r.width / 2, r.top + r.height / 2], [r.left + 3, r.top + 3], [r.right - 3, r.bottom - 3], [r.left + 3, r.bottom - 3], [r.right - 3, r.top + 3]]
+        .filter(([x, y]) => x >= 0 && y >= 0 && x < innerWidth && y < innerHeight);
+      const shown = pts.some(([x, y]) => { const top = document.elementFromPoint(x, y); return top && (top === e || e.contains(top) || top.contains(e)); });
+      if (pts.length && !shown) add('errors', 'focus-obscured', e);
+    }
+  }
+  if (document.activeElement && document.activeElement !== had) document.activeElement.blur();
+  for (const [x, t, l] of sx) { x.scrollTop = t; x.scrollLeft = l; }
+  out.stats.focus_checked = focused;
   return out;
 })()); } catch (e) { return JSON.stringify({ errors: [{ kind: 'probe-exception', at: String(e && e.stack || e).slice(0, 300) }], warnings: [], stats: {} }); } })()
 """
@@ -153,15 +206,41 @@ def main(argv):
         loop.exec()
         return res["v"]
 
-    def settle(max_ms=15000):
+    def settle(max_ms=45000):
+        """Wait until the page that was asked for is the one shown: the router has finished with this address and
+        nothing is marked busy.  (Looking only at the busy mark photographs the loading placeholder on a slow computer.)"""
         t0 = time.time()
         wait(400)
         while (time.time() - t0) * 1000 < max_ms:
-            busy = js("!!(document.getElementById('main') && document.getElementById('main').getAttribute('aria-busy'))")
-            if not busy:
-                wait(500)
-                return
+            ready = js("(() => { const m = document.getElementById('main'); return !!m && !m.getAttribute('aria-busy') "
+                       "&& typeof LAST_HASH !== 'undefined' && LAST_HASH === location.hash && !m.querySelector(':scope > .page > .skel'); })()")
+            if ready:
+                return fresh()
             wait(250)
+        return False
+
+    frame = {"n": 0}
+
+    def fresh(max_ms=20000):
+        """Wait until a picture of the window shows the page as it is now.
+
+        The engine hands finished frames to the window some time after the page changed, and on a slow computer
+        that takes long enough for a picture to show the page before.  A two-pixel mark in the corner of the page
+        is given a new colour; the picture is current once that colour is in it."""
+        from PySide6.QtCore import QPoint
+        frame["n"] += 1
+        rgb = (40 + frame["n"] * 67 % 180, 40 + frame["n"] * 131 % 180, 40 + frame["n"] * 29 % 180)
+        js("(() => { let m = document.getElementById('__frame'); if (!m) { m = document.createElement('div'); m.id = '__frame'; "
+           "m.style.cssText = 'position:fixed;left:0;top:0;width:2px;height:2px;z-index:2147483647;pointer-events:none'; "
+           "document.documentElement.append(m); } m.style.background = 'rgb(%d,%d,%d)'; })()" % rgb)
+        at = w.view.mapTo(w, QPoint(0, 0))
+        t0 = time.time()
+        while (time.time() - t0) * 1000 < max_ms:
+            c = w.grab().toImage().pixelColor(at.x(), at.y())
+            if max(abs(c.red() - rgb[0]), abs(c.green() - rgb[1]), abs(c.blue() - rgb[2])) <= 3:
+                return True
+            wait(120)
+        return False
 
     wait(4000)
     # resolve the routes that need an example (a chat, a person, a day, a table)
@@ -193,10 +272,11 @@ def main(argv):
         wd, ht = (int(x) for x in size.split("x"))
         w.resize(wd, ht)
         wait(600)
+        fresh()
         for r in resolved:
             w.console_errors.clear()
             js(f"location.hash = '#/{r}'")
-            settle()
+            shown = settle()
             if r.startswith("chats/"):          # open a message so the record panel is measured too
                 js("(() => { const b = document.querySelector('.bubble'); if (b) b.click(); })()")
                 wait(2500)
@@ -210,6 +290,8 @@ def main(argv):
                 res = {"errors": [{"kind": "probe-failed"}], "warnings": [], "stats": {}}
             for e in w.console_errors:
                 res["errors"].append({"kind": "script-error", "at": e[:200]})
+            if not shown:
+                res["errors"].append({"kind": "page-did-not-finish-loading", "at": r})
             if shots:                           # one picture per page and size, to look at what the numbers describe
                 fn = os.path.join(shots, f"{size}_{r.replace('/', '_')[:60]}.png")
                 w.grab().save(fn)

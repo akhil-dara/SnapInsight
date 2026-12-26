@@ -1,4 +1,4 @@
-"""Optional: fetch message media from Snapchat's content servers and decrypt it.
+"""Optional: fetch message media, Memories and vault items from Snapchat's content servers and decrypt them.
 
 This is the only part of SnapInsight that uses the network, and it never runs
 unless the examiner starts it.  Every run is written to the case's
@@ -24,6 +24,10 @@ The request is a plain HTTPS GET of that one object.  No account, cookie or
 token is used, nothing is sent to Snapchat's messaging service, and therefore
 no "opened", "viewed" or "screenshot" state changes and no receipt is produced.
 Snapchat's CDN will, like any web server, see the requesting IP address.
+
+Memories (the My Eyes Only vault included) are the same kind of object: ``memories.db`` stores the address of
+each saved snap's media, thumbnail and overlay, and the snap's own key and IV.  For these only the stored address
+is asked; none is rebuilt.  A thumbnail is a small pack (count, then length and picture for each) and is unpacked.
 
 Snapchat deletes server copies once every recipient has opened a snap and
 after its retention period, so older items return 404.  Only hosts under
@@ -182,6 +186,27 @@ def unpad(pt: bytes) -> Tuple[bytes, bool]:
     if 1 <= n <= 16 and pt.endswith(bytes([n]) * n):
         return pt[:-n], True
     return pt, False
+
+
+def thumbnail_parts(b: bytes) -> Optional[List[Tuple[int, bytes]]]:
+    """The pictures inside a Memories thumbnail as the servers hold it: a little-endian count, then for each picture
+    its length and its bytes.  -> [(offset, picture)], or None when the bytes are not exactly such a pack."""
+    if len(b) < 12:
+        return None
+    count = int.from_bytes(b[:4], "little")
+    if not 1 <= count <= 16:
+        return None
+    out, off = [], 4
+    for _ in range(count):
+        if off + 4 > len(b):
+            return None
+        n = int.from_bytes(b[off:off + 4], "little")
+        off += 4
+        if n < 12 or off + n > len(b) or sniff(b[off:off + n]) not in ("jpeg", "png", "webp", "gif"):
+            return None
+        out.append((off, b[off:off + n]))
+        off += n
+    return out if off == len(b) else None
 
 
 def sniff(b: bytes) -> str:
@@ -485,15 +510,26 @@ class RemoteStore:
         c.close()
         return out
 
-    def summary(self) -> Dict:
+    def summary(self, exclude: Optional[Iterable[str]] = None) -> Dict:
+        """What was asked for so far, by outcome and by file type.  ``exclude`` leaves items out by id: the store also
+        holds the objects of saved snaps, which a page about message media must not count."""
         if not self.exists():
             return {"total": 0, "by_status": [], "by_type": []}
+        skip = set(exclude or ())
         c = self.db()
-        s = {"total": c.execute("select count(*) from remote_media").fetchone()[0],
-             "by_status": [dict(r) for r in c.execute("select status, count(*) n, sum(plain_size) bytes from remote_media group by 1 order by 2 desc")],
-             "by_type": [dict(r) for r in c.execute("select type, count(*) n from remote_media where status='recovered' group by 1 order by 2 desc")]}
+        rows = [r for r in c.execute("select media_id, status, plain_size, type from remote_media") if r[0] not in skip]
         c.close()
-        return s
+        by_status: Dict[str, Dict] = {}
+        by_type: Dict[str, int] = {}
+        for _mid, status, size, kind in rows:
+            e = by_status.setdefault(status, {"status": status, "n": 0, "bytes": None})
+            e["n"] += 1
+            if size is not None:
+                e["bytes"] = (e["bytes"] or 0) + size
+            if status == "recovered":
+                by_type[kind] = by_type.get(kind, 0) + 1
+        return {"total": len(rows), "by_status": sorted(by_status.values(), key=lambda e: -e["n"]),
+                "by_type": [{"type": k, "n": n} for k, n in sorted(by_type.items(), key=lambda kv: -kv[1])]}
 
     def safe_file(self, rel: str) -> Optional[str]:
         """Absolute path of a recovered file, only if the store itself lists it."""
@@ -519,8 +555,8 @@ def fetch_one(store: RemoteStore, item: Dict, buckets: List[Tuple[str, str, str]
            "error": None}
     cands: List[Tuple[str, str]] = []
     if item.get("url"):
-        cands.append((item["url"], "stored in the message"))
-    for b in buckets:
+        cands.append((item["url"], item.get("address_source") or "stored in the message"))
+    for b in ([] if item.get("only_stored_address") else buckets):
         u = build_url(b, mid)
         if all(u != c[0] for c in cands):
             cands.append((u, f"rebuilt from the media id (bucket {b[1]} on {b[0]})"))
@@ -558,7 +594,8 @@ def fetch_one(store: RemoteStore, item: Dict, buckets: List[Tuple[str, str, str]
         rec["error"] = f"could not decrypt: {e}"
         return rec
     kind = sniff(pt)
-    if kind == "unknown" or not padded:
+    pack = thumbnail_parts(pt) if kind == "unknown" and padded else None
+    if (kind == "unknown" and not pack) or not padded:
         rec["status"], rec["error"] = "undecryptable", "the decrypted bytes are not a known media type (wrong key for this object?)"
         return rec
     os.makedirs(store.dir, exist_ok=True)
@@ -566,8 +603,17 @@ def fetch_one(store: RemoteStore, item: Dict, buckets: List[Tuple[str, str, str]
     # to the same text never share a file; nothing already in the folder is replaced.
     safe = ("".join(ch for ch in mid if ch.isalnum() or ch in "-_")[:48] + "-" +
             hashlib.sha256(mid.encode("utf-8", "surrogatepass")).hexdigest()[:10]).lstrip("-")
-    rel = _write_new(store.dir, f"{safe}.{ 'jpg' if kind == 'jpeg' else kind}", pt)
     members = []
+    if pack:                # a Memories thumbnail: the file kept is the picture; sizes and hashes below are the whole object's
+        kind = sniff(pack[0][1])
+        rel = _write_new(store.dir, f"{safe}.{'jpg' if kind == 'jpeg' else kind}", pack[0][1])
+        for n, (off, data) in enumerate(pack):
+            mk = sniff(data)
+            mrel = rel if n == 0 else _write_new(store.dir, f"{safe}__{n}_thumbnail.{'jpg' if mk == 'jpeg' else mk}", data)
+            members.append({"name": f"thumbnail {n + 1} of {len(pack)}", "role": "thumbnail", "type": mk, "size": len(data), "path": mrel,
+                            "sha256": hashlib.sha256(data).hexdigest(), "offset": off})
+    else:
+        rel = _write_new(store.dir, f"{safe}.{ 'jpg' if kind == 'jpeg' else kind}", pt)
     if kind == "zip":   # a snap with an overlay: the media and the overlay are separate entries
         try:
             total = 0
@@ -607,7 +653,12 @@ def save(store: RemoteStore, rec: Dict):
 
 def candidates(case_db: sqlite3.Connection, scope: str = "missing", conv: Optional[str] = None,
                message_id: Optional[int] = None, limit: int = 200, skip: Iterable[str] = ()) -> List[Dict]:
-    """Media items worth asking the server for, newest first, one row per distinct media id."""
+    """Media items worth asking the server for, newest first, one row per distinct media id.
+
+    ``scope``: ``missing`` / ``deleted`` / ``all`` for message media; ``memories`` for every stored object of every
+    saved snap; ``vault`` for the objects of the snaps in My Eyes Only now."""
+    if scope in MEMORY_SCOPES:
+        return _memory_candidates(case_db, scope, limit, skip)
     where = ["mm.media_id is not null", "mm.key_b64 is not null", "mm.iv_b64 is not null"]
     args: List = []
     if scope == "missing":
@@ -629,6 +680,28 @@ def candidates(case_db: sqlite3.Connection, scope: str = "missing", conv: Option
         seen.add(mid)
         out.append({"media_id": mid, "key_b64": r[1], "iv_b64": r[2], "url": r[3], "file_relpath": r[4],
                     "message_id": r[5], "created_ts": r[6]})
+        if len(out) >= limit:
+            break
+    return out
+
+
+MEMORY_SCOPES = ("memories", "vault")
+
+
+def _memory_candidates(case_db: sqlite3.Connection, scope: str, limit: int, skip: Iterable[str]) -> List[Dict]:
+    if not case_db.execute("select 1 from sqlite_master where type='table' and name='memory_media'").fetchone():
+        return []                                    # a case made before Memories addresses were kept
+    where = "url is not null and key_b64 is not null and iv_b64 is not null"
+    if scope == "vault":
+        where += " and is_private=1 and coalesce(marked_deleted, 0)=0"
+    skip, out, seen = set(skip), [], set()
+    for r in case_db.execute(f"select object_id, key_b64, iv_b64, url, role, snap_id, captured_ts from memory_media where {where} "
+                             "order by captured_ts desc, id"):
+        if r[0] in seen or r[0] in skip:
+            continue
+        seen.add(r[0])
+        out.append({"media_id": r[0], "key_b64": r[1], "iv_b64": r[2], "url": r[3], "role": r[4], "snap_id": r[5], "created_ts": r[6],
+                    "file_relpath": None, "message_id": None, "only_stored_address": True, "address_source": "stored with the Memory"})
         if len(out) >= limit:
             break
     return out

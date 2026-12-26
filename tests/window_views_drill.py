@@ -20,6 +20,7 @@ from PySide6.QtCore import QEventLoop, QTimer  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from snapinsight.desktop import app as desk  # noqa: E402
+from tests_support_window import leave  # noqa: E402
 
 seen, T0, LEFT = {}, time.time(), set(ONLY)
 desk.portable_dir = lambda: SETTINGS            # settings and page storage of this drill, not the examiner's own
@@ -56,7 +57,7 @@ def until(code, seconds=90):
             return v
         wait(60)
     print(json.dumps({"gave up waiting for": code, "seen": seen, "console": w.console_errors[:5]}, default=str))
-    os._exit(3)
+    leave(3)
 
 
 def do(name, body, seconds=90):
@@ -437,5 +438,4 @@ if not ONLY or "whole page" in ONLY:
 seen["console errors"] = w.console_errors[:5]
 seen["steps that do not exist"] = sorted(LEFT)
 print(json.dumps(seen, ensure_ascii=True))
-sys.stdout.flush()
-os._exit(0)
+leave()

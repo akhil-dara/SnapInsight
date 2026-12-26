@@ -53,8 +53,20 @@ def parse(ctx) -> Dict:
             ctx.log(skip_note("stories", name, e))
             continue
         rows = [r for r in rows if r.get("_source") != "ERROR"]
+        if name in ("story_snaps", "my_story_snaps"):
+            for r in rows:      # the time a post is shown under: newer versions store one; older ones only the snap's own time
+                r["when"] = r.get("display_timestamp") or r.get("posted_timestamp") or r.get("snap_timestamp") or r.get("creation_timestamp")
         case.add_artifact(name, title, cat, rows, desc, "see _source per row", "DATA")
         st[name] = len(rows)
+        if name == "my_story_snaps":
+            for r in rows:
+                ts = _ms(r.get("when"))
+                if ts:
+                    case.db.execute("insert into events(ts,kind,category,title,detail,ref,source) values(?,?,?,?,?,?,?)",
+                                    (ts, "story_posted", "Stories", f"Posted to {r.get('story_display_name') or 'a story'}",
+                                     " · ".join(str(x) for x in ((r.get("snap_media_type_name") or "").capitalize() or None, r.get("caption"),
+                                                f"{r['friend_view_count']} views" if r.get("friend_view_count") else None) if x),
+                                     r.get("snap_id"), r.get("_source")))
         if name in ("discover_views", "carved_discover_views"):
             for r in rows:
                 ts = r.get("view_start_ms") or _ms(r.get("view_start"))

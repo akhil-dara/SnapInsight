@@ -399,6 +399,22 @@ class ReleaseWorkflows(unittest.TestCase):
         self.assertNotIn("pip install", jobs[1], "nothing is installed where the write token is")
         self.assertNotIn("tests/requirements.txt", text, "what only the tests need never reaches the release build")
 
+    def test_every_third_party_module_the_build_bundles_has_its_licence_collected(self):
+        """A module named in the build's own list ships in the package, so its licence must ship too."""
+        import importlib.util
+        import re
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        spec = importlib.util.spec_from_file_location("third_party_licenses", os.path.join(root, "tools", "third_party_licenses.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        collected = {re.sub(r"[-_.]+", "-", d).lower() for d in mod.DISTRIBUTIONS}
+        with open(os.path.join(root, "snapinsight.spec"), encoding="utf-8") as fh:
+            hidden = fh.read().split("hidden = ", 1)[1].split("]", 1)[0]
+        bundled = {m.split(".")[0].lower() for m in re.findall(r'"([A-Za-z0-9_.]+)"', hidden)} - {"snapinsight"}
+        for module in sorted(bundled):
+            self.assertTrue(any(d == module or d.startswith(module + "-") or d.startswith(module) for d in collected),
+                            f"the build bundles {module}; its licence is not collected")
+
     def test_lock_file_has_a_hash_for_every_package(self):
         import re
         for file, packages in (("requirements-lock.txt", 5), (os.path.join("tests", "requirements.txt"), 1)):

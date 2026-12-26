@@ -145,7 +145,10 @@ SOURCE_PAGE = ["Feed", "Send-to", "Group", "Quick chat", "Maps", "Group invite s
                "Group invite link", "One-on-one", "Context", "Communities", "New chat"]  # SourcePage.java
 QUOTED_STATUS = ["Unknown", "Available", "Deleted", "Joined after original", "Unavailable",
                  "Story media deleted by poster", "Hidden"]                # QuotedMessageContentStatus.java
-REACTION_INTENTION = {1: "Love / heart (intention 1)", 2: "Custom emoji (intention 2)", 3: "Intention 3"}  # INFER
+# Built-in (Bitmoji) reactions by type number.  1 is the heart: DATA, a reaction documented as a heart in the notes of
+# a public reference image is stored as type 1.  Other types are shown by number until an example names them.
+REACTION_INTENTION = {1: "Heart"}
+REACTION_GLYPH = {1: "\u2764"}            # what a page may draw for a named type; the stored value is the number
 MEDIA_TYPE = {0: "Unknown", 1: "Image", 2: "Video", 3: "GIF"}             # MediaType.java
 FRIEND_LINK_DJINNI = ["UNKNOWN", "MUTUAL_FRIEND", "FOLLOWER", "PENDING", "BLOCKED", "INCOMING", "DELETED"]  # FriendLink.java (djinni order)
 MESSAGE_ENCRYPTION = ["NONE", "EEL", "KRAKEN", "FIDELIUS", "CLEARTEXTKEY", "UNEXPECTED"]  # MessageEncryption.java
@@ -165,3 +168,10 @@ def enum_name(table, i, default=None):
         return table[i]
     except (IndexError, TypeError):
         return default if default is not None else f"#{i}"
+
+
+# Accounts Snapchat itself puts in every friends table.  The same two user IDs, each as a friend link (type 0) with no
+# added time on either side, are in every account examined; nobody added them and they added nobody.
+SERVICE_ACCOUNTS = {"84ee8839-3911-492d-8b94-72dd80f3713a": "Team Snapchat", "b42f1f70-5a8b-4c53-8c25-34e7ec9e6781": "My AI"}
+SERVICE_NOTE = ("Snapchat puts this account in every friends list itself: the friend link has no added time on either side, "
+                "so nobody added anybody.")

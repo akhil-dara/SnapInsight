@@ -67,13 +67,40 @@ def _copy_db(root, relpath):
     return dst
 
 
+class _Row(sqlite3.Row):
+    """A row in which a column the table does not have reads as None.  Snapchat adds columns from version to
+    version; an extraction made by an older version must still give every row it holds."""
+
+    def __getitem__(self, key):
+        try:
+            return super().__getitem__(key)
+        except IndexError:
+            if isinstance(key, str):
+                return None
+            raise
+
+
 def _connect(root, relpath):
     p = _copy_db(root, relpath)
     if not p:
         return None
     c = sqlite3.connect(p)
-    c.row_factory = sqlite3.Row
+    c.row_factory = _Row
     return c
+
+
+def _columns(c, table):
+    return [r[1] for r in c.execute('pragma table_info("%s")' % table.replace('"', '""'))]
+
+
+def _first_column(c, table, names):
+    """The first of ``names`` this version of the table has, or None."""
+    have = set(_columns(c, table))
+    return next((n for n in names if n in have), None)
+
+
+# the time a story snap is shown under: the column newer versions have, else when it was posted or made
+STORY_SNAP_TIME = ('displayTimestamp', 'postedTimestamp', 'creationTimestamp')
 
 
 def _tables(c):
@@ -507,8 +534,11 @@ def stories(root):
     if 'MobStoryMetadata' in _tables(c):
         for r in c.execute('select * from MobStoryMetadata'):
             mob[r['storyRowId']] = r
-    cnt = {r[0]: (r[1], r[2]) for r in c.execute(
-        'select storyRowId, count(*), max(displayTimestamp) from StorySnap group by storyRowId')}
+    cnt = {}
+    if 'StorySnap' in _tables(c):
+        when = _first_column(c, 'StorySnap', STORY_SNAP_TIME)
+        cnt = {r[0]: (r[1], r[2]) for r in c.execute(
+            'select storyRowId, count(*), %s from StorySnap group by storyRowId' % ('max("%s")' % when if when else 'null'))}
     out = []
     for r in c.execute('select * from Story order by _id'):
         u = r['userId']
@@ -582,7 +612,7 @@ def story_snaps(root):
          'sn.snapId as _snapId, sn.mediaId as _mediaId, sn.mediaUrl as _mediaUrl, sn.mediaKey as _mediaKey, '
          'sn.mediaIv as _mediaIv, sn.snapType as _snapType, sn.durationInMs as _dur, sn.timestamp as _snapTs '
          'from StorySnap ss left join Story s on s._id=ss.storyRowId left join Snap sn on sn._id=ss.snapRowId '
-         'order by ss.displayTimestamp')
+         'order by ss."%s"' % (_first_column(c, 'StorySnap', STORY_SNAP_TIME) or '_id'))
     for r in c.execute(q):
         uid = r['userId']
         ch = _context_hint(r['contextHint']) if r['contextHint'] else {'venue_ids': [], 'hashtags': []}

@@ -121,6 +121,21 @@ def dur(sec) -> str:
     return f"{d} day{'s' if d != 1 else ''}" + (f" {round(rest / 3600)} h" if rest >= 3600 else "")
 
 
+def playback_text(m) -> str:
+    """How a snap plays, in the words of the chat view: a photo's timer or its no-limit mark, a video's length and
+    whether it repeats.  Empty where the record gives no reading."""
+    p = (m.get("details") or {}).get("playback") if m.get("kind") == "snap" else None
+    if not p:
+        return ""
+    if p.get("kind") == "video":
+        length = f"{p['ms'] / 1000:.1f}".rstrip("0").rstrip(".") + " s" if p.get("ms") else ""
+        how = "loops" if p.get("no_limit") else "plays once" if p.get("label") == "Plays once" else ""
+        return ", ".join(x for x in (length, how) if x)
+    if p.get("seconds"):
+        return f"{p['seconds']} s timer"
+    return "no time limit" if p.get("no_limit") else ""
+
+
 KIND = {"text": "Chat", "snap": "Snap", "media": "Photo / video", "share": "Share", "sticker": "Sticker", "status": "Status",
         "notification_item": "Team Snapchat notification", "story_reply": "Story reply", "creative_tool_item": "Creative tool item",
         "voice_note": "Voice note", "ad": "Sponsored", "map_reaction": "Map reaction"}
@@ -268,10 +283,10 @@ def message_html(pkg: Package, m: Dict[str, Any], owner: str, is_group: bool, co
         out.append(f'<div class="quote">Reply to message #{esc(m["quoted_server_id"])} (not stored on the device)</div>')
     if m.get("kind") != "text":
         bs = m.get("bundle_size") or 0
-        extra = ""
+        extra = " · " + playback_text(m) if playback_text(m) else ""
         if bs > 1:
             n = len(m.get("_parts") or [m])
-            extra = f" · one recording in {bs} parts" + (f" · {n} stored for this chat" if n < bs else "")
+            extra += f" · one recording in {bs} parts" + (f" · {n} stored for this chat" if n < bs else "")
         out.append(f'<div class="kind">{esc(KIND.get(m.get("kind"), m.get("kind")))}{esc(extra)}</div>')
     sh = (m.get("details") or {}).get("share") or {}
     if sh:
@@ -300,7 +315,7 @@ def message_html(pkg: Package, m: Dict[str, Any], owner: str, is_group: bool, co
         out.append(f'<div class="else">Part {pe["bundle_index"] + 1} of this recording has no record in this chat; it is the same recording '
                    f'sent at the same moment to {pe.get("conversations")} other chat(s), shown from one of those records.</div><div class="meds">{tiles}</div>')
     if m.get("reactions"):
-        out.append('<div class="reacts">' + "".join(f'<span>{esc(r.get("emoji") or ("Bitmoji reaction " + str(r.get("intention"))))} {esc(((r.get("who") or {}).get("name") or "").split(" ")[0])}</span>' for r in m["reactions"]) + "</div>")
+        out.append('<div class="reacts">' + "".join(f'<span>{esc(r.get("emoji") or r.get("glyph") or r.get("label") or ("Bitmoji reaction, type " + str(r.get("intention"))))} {esc(((r.get("who") or {}).get("name") or "").split(" ")[0])}</span>' for r in m["reactions"]) + "</div>")
     for u in (m.get("details") or {}).get("links") or []:
         out.append(f'<div class="lnk">🔗 <span class="mono">{esc(u)}</span></div>')
     foot = []

@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import html
 import json
 import os
 import sqlite3
 from typing import Optional
 
-from . import __version__
+from . import __version__, enums, recovered_groups
 
 CSS = """
 :root{--paper:#f5f6f8;--ink:#1a1c21;--ink2:#474c57;--rule:#d8dce3;--accent:#1d3d8f;--tape:#b83c12;--tapes:#fbe9df;--me:#e3e9f6}
@@ -22,6 +23,9 @@ table{border-collapse:collapse;width:100%;font-size:13px;background:#fff;margin:
 .sys{text-align:center;font-size:12.5px;color:var(--ink2);margin:6px 0}.toc a{color:var(--accent)}.note{border-left:3px solid var(--rule);padding:2px 10px;color:var(--ink2);font-size:13px}
 @media print{.wrap{max-width:none;padding:0}h2{page-break-before:always}}
 """
+
+
+SERVICE_LABEL = "Snapchat's own account"
 
 
 def esc(v) -> str:
@@ -103,6 +107,62 @@ def _acquisition(con, q, meta, case_path):
     return out
 
 
+def _saved_snaps(q, meta):
+    """Memories and the My Eyes Only vault: what was found and where it stands.  No hash, key or passcode is printed,
+    nor where in the list of candidates a passcode was found: the order of candidates is public, so that would give it away."""
+    has = lambda t: bool(q("select 1 from sqlite_master where type='table' and name=?", (t,)))
+    out = ["<h2 id='meo'>0. Memories and My Eyes Only</h2>"]
+    if not has("a_memories"):
+        return out + ["<p>No Memories database was read in this case.</p>"]
+    m = q("""select count(*) n, sum(has_location in (1,'1')) located, sum(is_favorite in (1,'1')) fav,
+                    sum(is_private in (1,'1') and has_deleted not in (1,'1')) private from a_memories""")[0]
+    out.append(f"<table><tr><th>Item</th><th>Count</th></tr><tr><td>Saved snaps (Memories)</td><td>{m['n'] or 0:,}</td></tr>"
+               f"<tr><td>With stored coordinates</td><td>{m['located'] or 0:,}</td></tr><tr><td>Marked as favourite</td><td>{m['fav'] or 0:,}</td></tr>"
+               f"<tr><td>In My Eyes Only</td><td>{m['private'] or 0:,}</td></tr>")
+    if has("memory_files"):
+        f = q("select count(*) n, sum(snap_id is not null) linked from memory_files where role='media'")[0]
+        out.append(f"<tr><td>Media files cached on the phone</td><td>{f['n'] or 0:,}, of which {f['linked'] or 0:,} tied to one record "
+                   "by stored size, kind and picture size (an inference)</td></tr>")
+    out.append("</table>")
+    try:
+        v = json.loads(meta.get("vault") or "{}")
+    except ValueError:
+        v = {}
+    recs = q("select id, state, cost, copies, source, hashed_passcode, master_key, passcode, search from vault_records order by id") if has("vault_records") else []
+    if not recs:
+        return out + ["<h3>My Eyes Only</h3><p>Not set up on this phone: no vault record was found, in the database or in space it no longer uses.</p>"]
+    out.append("<h3>My Eyes Only</h3><p class='note'>The vault's passcode guards the screen in the app. The master key is stored beside the passcode "
+               "hash and is not wrapped by it, so the items are decrypted without the passcode. The passcode, the hash and the keys are kept "
+               "in the case and shown in the program on request; they are not printed in this report.</p>"
+               "<table><tr><th>Record</th><th>Where it stands</th><th>Passcode hash</th><th>Master key</th><th>Passcode</th></tr>")
+    for r in recs:
+        try:
+            done = json.loads(r["search"] or "{}")
+        except ValueError:
+            done = {}
+        if r["passcode"]:
+            kind = "a four-digit passcode" if len(r["passcode"]) == 4 and r["passcode"].isdigit() else "a passphrase"
+            pc = (f"Confirmed: {kind} given to the examiner fits the stored hash" if done.get("method") == "given to the examiner and checked"
+                  else f"Found by trying {esc(done.get('method') or 'candidates')}: {kind}")
+        elif done.get("outcome") == "not found":
+            pc = f"Not found among {done.get('of') or 0:,} candidates ({esc(done.get('method') or 'search')})"
+        elif done.get("outcome") == "stopped":
+            pc = "Search stopped before it finished"
+        else:
+            pc = "Not searched"
+        fp = hashlib.sha256(str(r["hashed_passcode"]).encode("utf-8")).hexdigest()[:12] if r["hashed_passcode"] else ""
+        out.append(f"<tr><td>{r['id']} · {'in use' if r['state'] == 'live' else esc(r['state'])}</td><td class='mono'>{esc(r['source'])}"
+                   + (f" (+{r['copies'] - 1} more)" if (r["copies"] or 1) > 1 else "") + "</td>"
+                   f"<td>{'bcrypt, cost ' + str(r['cost']) + ', fingerprint ' + fp if fp else 'not recovered'}</td>"
+                   f"<td>{'stored on the phone' if r['master_key'] else 'not recovered'}</td><td>{pc}</td></tr>")
+    out.append("</table>")
+    if v.get("wrapped"):
+        out.append(f"<p>Item keys: {v.get('unwrapped', 0):,} of {v['wrapped']:,} unwrapped with the master key"
+                   + (f"; {v.get('agree', 0):,} equal the copy the app kept in the clear" if v.get("agree") else "")
+                   + (f"; <b>{v['differ']:,} differ</b>" if v.get("differ") else "") + ".</p>")
+    return out
+
+
 def write_report(case_path: str, out: Optional[str] = None, transcripts: bool = True) -> str:
     con = sqlite3.connect(f"file:{case_path}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
@@ -116,7 +176,7 @@ def write_report(case_path: str, out: Optional[str] = None, transcripts: bool = 
     w(f"<!doctype html><html lang='en'><meta charset='utf-8'><title>SnapInsight report</title><style>{CSS}</style><div class='wrap'>")
     w(f"<h1>Snapchat for Android — forensic report</h1><div class='muted'>Generated {esc(dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%d %H:%M UTC'))} by SnapInsight {esc(__version__)}</div>")
     w("<div class='toc'><h2>Contents</h2><ol><li><a href='#ev'>Evidence & integrity</a></li><li><a href='#acct'>Account owner</a></li>"
-      "<li><a href='#sum'>Summary</a></li><li><a href='#conv'>Conversations</a></li><li><a href='#ppl'>People, relationships and groups</a></li><li><a href='#calls'>Calls</a></li><li><a href='#traces'>Deleted content and traces</a></li><li><a href='#srv'>Media recovered from Snapchat's servers</a></li><li><a href='#rec'>Recovered data</a></li>"
+      "<li><a href='#sum'>Summary</a></li><li><a href='#conv'>Conversations</a></li><li><a href='#ppl'>People, relationships and groups</a></li><li><a href='#calls'>Calls</a></li><li><a href='#traces'>Deleted content and traces</a></li><li><a href='#meo'>Memories and My Eyes Only</a></li><li><a href='#srv'>Media recovered from Snapchat's servers</a></li><li><a href='#rec'>Recovered data</a></li>"
       "<li><a href='#art'>Artifact inventory</a></li><li><a href='#meth'>Method & interpretation basis</a></li>"
       + ("<li><a href='#tr'>Transcripts</a></li>" if transcripts else "") + "<li><a href='#cust'>Chain of custody</a></li></ol></div>")
     w("<h2 id='ev'>1. Evidence & integrity</h2>")
@@ -137,15 +197,21 @@ def write_report(case_path: str, out: Optional[str] = None, transcripts: bool = 
     s = q("""select count(*) n, sum(recovery_status='live') live, sum(recovery_status='deleted') del, sum(kind='snap') snaps,
              sum(kind='text') texts, min(created_ts) a, max(created_ts) b from messages""")[0]
     w("<h2 id='sum'>3. Summary</h2><table><tr><th>Item</th><th>Count</th></tr>")
+    rec_rows, rec_groups = recovered_groups.arrange(q("select db, tbl, status, count(*) n from recovered group by 1,2,3"))
     for label, v in (("Messages in live database", s["live"]), ("Messages recovered from deleted space", s["del"]), ("Snaps", s["snaps"]),
                      ("Chat texts", s["texts"]), ("Conversations", q("select count(*) n from conversations")[0]["n"]),
                      ("Known users", q("select count(*) n from users")[0]["n"]), ("Media files indexed", q("select count(*) n from media_files")[0]["n"]),
                      ("Messages with media cached on device", q("select count(distinct message_id) n from message_media where file_relpath is not null")[0]["n"]),
-                     ("Other recovered database rows", q("select count(*) n from recovered")[0]["n"])):
+                     *[(f"Rows recovered in other databases: {g['title'].lower()}", g["rows"]) for g in rec_groups]):
         w(f"<tr><td>{label}</td><td>{v or 0:,}</td></tr>")
     w(f"</table><p>Messages span {esc(ts(s['a']))} to {esc(ts(s['b']))}.</p>")
+    # Snapchat's own two accounts sit in every friends table as friend links nobody made: counted on their own line.
+    svc = list(enums.SERVICE_ACCOUNTS)
+    in_svc = "user_id in (%s)" % ",".join("?" * len(svc))
+    rel = q(f"""select case when {in_svc} then 'Snapchat''s own account' else friend_status end friend_status, count(*) n
+                from users group by 1 order by 2 desc""", svc)
     w("<h3>Relationships</h3><table><tr><th>Relationship</th><th>Users</th></tr>" +
-      "".join(f"<tr><td>{esc(r['friend_status'])}</td><td>{r['n']:,}</td></tr>" for r in q("select friend_status, count(*) n from users group by 1 order by 2 desc")) + "</table>")
+      "".join(f"<tr><td>{esc(r['friend_status'])}</td><td>{r['n']:,}</td></tr>" for r in rel) + "</table>")
     ann = os.path.join(os.path.dirname(os.path.abspath(case_path)), "annotations.db")
     if os.path.exists(ann):
         a = sqlite3.connect(f"file:{ann}?mode=ro", uri=True)
@@ -174,6 +240,7 @@ def write_report(case_path: str, out: Optional[str] = None, transcripts: bool = 
     ucols = {r[1] for r in con.execute("pragma table_info(users)")}
     w("<h2 id='ppl'>0. People, relationships and groups</h2><p class='note'>Users with a recorded relationship to the account owner "
       "(suggested and merely known users are left out; the tool lists them all). Mutual means both sides added each other. "
+      "Snapchat's own accounts (Team Snapchat, My AI) are in every friends list with no added time on either side: nobody added anybody. "
       "Markers are values the app stored itself, such as “3+ mutual friends” as the reason someone was suggested. "
       "The phone does not store which friends are mutual. A birthday is month and day only: Snapchat stores no year for other users.</p>")
     marks = {}
@@ -184,12 +251,12 @@ def write_report(case_path: str, out: Optional[str] = None, transcripts: bool = 
     av = "avatar_relpath" if "avatar_relpath" in ucols else "null as avatar_relpath"
     ppl = q(f"""select user_id, username, display_name, friend_status, birthday, added_ts, added_me_ts, streak_len, best_friend, {av}, source
                 from users where friend_status not in ('Suggested','Known user (no friend link)')
-                order by is_owner desc, (friend_status='Friend (mutual)') desc, coalesce(added_ts, added_me_ts, 0) desc""")
+                order by is_owner desc, ({in_svc}) asc, (friend_status='Friend (mutual)') desc, coalesce(added_ts, added_me_ts, 0) desc""", svc)
     w("<table><tr><th>Name</th><th>Username</th><th>Relationship</th><th>Birthday</th><th>Owner added them</th><th>They added owner</th>"
       "<th>Markers stored by the app</th><th>Pictures on device</th><th>User ID / source</th></tr>")
     for u in ppl:
         w(f"<tr><td>{esc(u['display_name'] or '')}{' (best friend)' if u['best_friend'] else ''}</td><td>{esc(u['username'] or '')}</td>"
-          f"<td>{esc(u['friend_status'] or '')}</td><td>{esc(u['birthday'] or '')}</td><td>{ts(u['added_ts']) if u['added_ts'] else ''}</td>"
+          f"<td>{esc(SERVICE_LABEL if u['user_id'] in enums.SERVICE_ACCOUNTS else u['friend_status'] or '')}</td><td>{esc(u['birthday'] or '')}</td><td>{ts(u['added_ts']) if u['added_ts'] else ''}</td>"
           f"<td>{ts(u['added_me_ts']) if u['added_me_ts'] else ''}</td><td>{esc('; '.join(marks.get(u['user_id'], [])))}</td>"
           f"<td>{pics.get(u['user_id'], '')}{('<div class=mono>' + esc(u['avatar_relpath']) + '</div>') if u['avatar_relpath'] else ''}</td>"
           f"<td class='mono'>{esc(u['user_id'])}<br>{esc(u['source'] or '')}</td></tr>")
@@ -234,6 +301,7 @@ def write_report(case_path: str, out: Optional[str] = None, transcripts: bool = 
     n_calls_rec = sum(1 for c in call_rows if c["status"] != "live")
     n_ref_only = one("select count(*) from message_media where file_relpath is null")
     n_other = one("select count(*) from recovered")
+    n_acct = next((g["rows"] for g in rec_groups if g["id"] == "account"), 0)
     n_missing = sum(g["missing"] for g in gaps)
     w("<table><tr><th>Trace</th><th>Count</th></tr>"
       f"<tr><td>Messages recovered from deleted database space</td><td>{n_rec:,}</td></tr>"
@@ -241,11 +309,14 @@ def write_report(case_path: str, out: Optional[str] = None, transcripts: bool = 
       f"<tr><td>Replies to a message that is not stored</td><td>{n_dangling:,}</td></tr>"
       f"<tr><td>Calls recovered from the call log</td><td>{n_calls_rec:,}</td></tr>"
       f"<tr><td>Media referenced by a message but not cached on the device</td><td>{n_ref_only:,}</td></tr>"
-      f"<tr><td>Rows recovered in other databases</td><td>{n_other:,}</td></tr></table>")
+      f"<tr><td>Account-data rows recovered in other databases</td><td>{n_acct:,}</td></tr>"
+      f"<tr><td>All rows recovered in other databases (with app state and downloaded content)</td><td>{n_other:,}</td></tr></table>")
     if gaps:
         convname = {c["conv_id"]: c["display"] for c in convs}
         w("<h3>Conversations with the most missing message numbers</h3><table><tr><th>Conversation</th><th>Stored</th><th>Numbers seen</th><th>Not stored</th></tr>" +
           "".join(f"<tr><td>{esc(convname.get(g['conv_id'], g['conv_id'][:8]))}</td><td>{g['have']:,}</td><td class='mono'>{g['lo']}–{g['hi']}</td><td>{g['missing']:,}</td></tr>" for g in gaps[:25]) + "</table>")
+    for line in _saved_snaps(q, meta):
+        w(line)
     # ---- media recovered from Snapchat's servers (only if the examiner ran that step)
     w("<h2 id='srv'>0. Media recovered from Snapchat's servers</h2>")
     rpath = os.path.join(os.path.dirname(os.path.abspath(case_path)), "remote.db")
@@ -255,12 +326,16 @@ def write_report(case_path: str, out: Optional[str] = None, transcripts: bool = 
         rrows = [dict(r) for r in rc.execute("select * from remote_media order by fetched_utc")]
         rc.close()
         got = [r for r in rrows if r["status"] == "recovered"]
-        w(f"<p class='note'>The examiner chose to contact Snapchat's content servers. {len(rrows):,} media items were requested by plain download "
-          f"(no account or token, no receipt); {len(got):,} were recovered and decrypted with the key stored in the message. "
+        # the same store holds message media and the stored objects of saved snaps; say which each one is
+        saved = {r["object_id"]: r["is_private"] for r in q("select object_id, is_private from memory_media")} \
+            if q("select 1 from sqlite_master where type='table' and name='memory_media'") else {}
+        what = lambda mid: ("My Eyes Only" if saved[mid] else "Memories") if mid in saved else "Message media"
+        w(f"<p class='note'>The examiner chose to contact Snapchat's content servers. {len(rrows):,} items were requested by plain download "
+          f"(no account or token, no receipt); {len(got):,} were recovered and decrypted with the key stored in the evidence for each item. "
           "Files are in the case folder under remote_media. Each run is in the custody log.</p>"
-          "<table><tr><th>Media ID</th><th>Type</th><th>Bytes</th><th>SHA-256 (decrypted)</th><th>Server stored it</th><th>Fetched (UTC)</th><th>Address</th></tr>")
+          "<table><tr><th>Media ID</th><th>Of</th><th>Type</th><th>Bytes</th><th>SHA-256 (decrypted)</th><th>Server stored it</th><th>Fetched (UTC)</th><th>Address</th></tr>")
         for r in got:
-            w(f"<tr><td class='mono'>{esc(r['media_id'])}</td><td>{esc(r['type'])}</td><td>{r['plain_size']:,}</td><td class='mono'>{esc(r['plain_sha256'])}</td>"
+            w(f"<tr><td class='mono'>{esc(r['media_id'])}</td><td>{what(r['media_id'])}</td><td>{esc(r['type'])}</td><td>{r['plain_size']:,}</td><td class='mono'>{esc(r['plain_sha256'])}</td>"
               f"<td>{esc(r['server_last_modified'])}</td><td>{esc(r['fetched_utc'])}</td><td>{esc(r['address_source'])}</td></tr>")
         w("</table>")
     else:
@@ -276,9 +351,13 @@ def write_report(case_path: str, out: Optional[str] = None, transcripts: bool = 
     for r in q("select conv_id, sender_id, created_ts, text, source from messages where recovery_status<>'live' and text is not null order by created_ts"):
         w(f"<tr><td>{ts(r['created_ts'])}</td><td>{esc(cmap.get(r['conv_id'], r['conv_id'][:8]))}</td><td>{esc(name(r['sender_id']))}</td>"
           f"<td>{esc(r['text'])}</td><td class='mono'>{esc(r['source'])}</td></tr>")
-    w("</table><h3>Other databases</h3><table><tr><th>Database</th><th>Table</th><th>Status</th><th>Rows</th></tr>" +
-      "".join(f"<tr><td class='mono'>{esc(r['db'])}</td><td>{esc(r['tbl'])}</td><td>{esc(r['status'])}</td><td>{r['n']:,}</td></tr>"
-              for r in q("select db, tbl, status, count(*) n from recovered group by 1,2,3 order by 4 desc")) + "</table>")
+    w("</table><h3>Other databases</h3><p class='note'>Tables are grouped by what they hold, account data first. Most recovered rows "
+      "on a phone are content the app downloaded to offer and its own bookkeeping; they are counted here and say little about the person.</p>")
+    for g in rec_groups:
+        w(f"<h4>{esc(g['title'])}: {g['rows']:,} rows in {g['tables']:,} tables</h4><p class='muted'>{esc(g['note'])}</p>"
+          "<table><tr><th>Database</th><th>Table</th><th>Status</th><th>Rows</th></tr>" +
+          "".join(f"<tr><td class='mono'>{esc(r['db'])}</td><td>{esc(r['tbl'])}</td><td>{esc(r['status'])}</td><td>{r['n']:,}</td></tr>"
+                  for r in rec_rows if r["group"] == g["id"]) + "</table>")
     w("<h2 id='art'>6. Artifact inventory</h2><table><tr><th>Artifact</th><th>Category</th><th>Rows</th><th>Basis</th><th>Source</th></tr>" +
       "".join(f"<tr><td>{esc(a['title'])}</td><td>{esc(a['category'])}</td><td>{a['rows']:,}</td><td>{esc(a['basis'])}</td><td class='mono'>{esc(a['source'])}</td></tr>"
               for a in q("select * from artifact_catalog order by category, title")) + "</table>")

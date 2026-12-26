@@ -32,6 +32,8 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
+sys.path.append(os.path.join(ROOT, "tests"))
+from tests_support_window import leave  # noqa: E402
 
 PAGES = ["account", "chats", "@chat", "groups", "people", "@person", "calls", "calendar", "timeline", "media", "links", "memories",
          "stories", "ai", "map", "traces", "list/saved", "list/all", "recovery", "recovered", "artifacts", "@artifact", "evidence", "tagged",
@@ -303,7 +305,7 @@ def main(argv=None) -> int:
     if a.messages:
         shutil.rmtree(os.path.dirname(case), ignore_errors=True)
     shutil.rmtree(settings, ignore_errors=True)
-    os._exit(1 if problems else 0)                            # Qt's own shutdown is not part of the test
+    leave(1 if problems else 0)                               # Qt's own shutdown is not part of the test
 
 
 if __name__ == "__main__":

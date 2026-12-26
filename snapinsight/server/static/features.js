@@ -71,22 +71,38 @@ async function provSheet(source) {
 let PEOPLE = { tab: "rel", q: "", has: "", sort: "recent" };
 const REL_TABS = [
   ["rel", "Relationships", null], ["Friend (mutual)", "Friends", "Friend (mutual)"], ["Added by owner (not added back)", "Owner added", "Added by owner (not added back)"],
-  ["Added the owner (pending)", "Added the owner", "Added the owner (pending)"], ["Blocked", "Blocked", "Blocked"], ["Removed / deleted", "Removed", "Removed / deleted"], ["all", "Everyone", null],
+  ["Added the owner (pending)", "Added the owner", "Added the owner (pending)"], ["Blocked", "Blocked", "Blocked"], ["Removed / deleted", "Removed", "Removed / deleted"],
+  ["service", "Snapchat's own", null], ["Suggested", "Suggested", "Suggested"], ["all", "Everyone", null],
 ];
-function relChip(st) {
+// What each tab holds, said once under the tabs: a count without its meaning invites the wrong reading.
+const REL_NOTES = {
+  "Friend (mutual)": "Both sides added each other (friend link type 0). Snapchat's own two accounts are listed separately.",
+  service: "Snapchat puts these accounts in every friends list itself. The friend link has no added time on either side: nobody added anybody.",
+  Suggested: "Accounts the app offered in Quick Add. A suggestion is the app's doing: it does not show that the account holder knows the person, searched for them or looked at them.",
+};
+function relChip(st, u) {
+  if (u && u.service) return h("span", { class: "chip", title: u.service_note || "" }, "Snapchat's own account");
   const s = st || "—";
   return h("span", { class: "chip" + (/mutual/i.test(s) ? " ok" : /block/i.test(s) ? " warn" : /owner$/i.test(s) ? " accent" : "") }, s);
 }
 async function vPeople(args) {
   if (args[0] !== undefined && args[0] !== "") PEOPLE.tab = args[0];
   const tab = REL_TABS.find(t => t[0] === PEOPLE.tab) || REL_TABS[0];
-  const fetchPeople = offset => api("/api/people", { status: tab[2] || "", scope: tab[0] === "all" ? "all" : "", has: PEOPLE.has, q: PEOPLE.q, sort: PEOPLE.sort, limit: portion(offset), offset });
+  const fetchPeople = offset => api("/api/people", { status: tab[2] || "", scope: tab[0] === "all" || tab[0] === "service" ? tab[0] : "", has: PEOPLE.has, q: PEOPLE.q, sort: PEOPLE.sort, limit: portion(offset), offset });
   let data = await fetchPeople(0);
   let rowsAll = data.people;
-  const count = st => (data.statuses.find(s => s.s === st) || { n: 0 }).n;
-  const tabs = h("div", { class: "pills", role: "tablist", "aria-label": "Relationship" }, REL_TABS.map(t =>
+  const g = data.groups || {};
+  const count = t => t[0] === "all" ? data.total : t[0] === "rel" ? g.relationships : t[0] === "service" ? g.service
+    : t[0] === "Friend (mutual)" ? g.friends : (data.statuses.find(s => s.s === t[2]) || { n: 0 }).n;
+  // A kind the case has none of is not offered as a tab (the app's own accounts and suggestions always are: their absence is a finding).
+  const shown = REL_TABS.filter(t => ["rel", "Friend (mutual)", "service", "Suggested", "all"].includes(t[0]) || count(t) || t[0] === tab[0]);
+  const tabs = h("div", { class: "pills", role: "tablist", "aria-label": "Relationship" }, shown.map(t =>
     h("a", { role: "tab", href: "#/people/" + encodeURIComponent(t[0]), "aria-selected": String(t[0] === tab[0]) }, t[1],
-      h("span", { class: "n" }, t[0] === "all" ? fmtN(data.total) : t[2] ? fmtN(count(t[2])) : ""))));
+      h("span", { class: "n" }, count(t) == null ? "" : fmtN(count(t))))));
+  const holder = data.holder ? h("p", { class: "holderline" }, "Account holder: ", h("a", { class: "pcell plain", href: "#/person/" + data.holder.user_id },
+    avatar(data.holder.display_name || data.holder.username, data.holder.user_id, false, data.holder.avatar_relpath),
+    h("span", { style: "font-weight:600" }, data.holder.display_name || data.holder.username || "—"), data.holder.username ? h("span", { class: "faint" }, "@" + data.holder.username) : null),
+    h("span", { class: "faint" }, ` · ${fmtN(g.friends || 0)} friend${g.friends === 1 ? "" : "s"} · ${fmtN(g.suggested || 0)} suggested by the app · ${fmtN(g.everyone || data.total)} accounts known to the phone`)) : null;
   const tbody = h("tbody");
   const info = h("span", { class: "faint", style: "font-size:12.5px", role: "status" });
   const more = h("div");
@@ -102,7 +118,7 @@ async function vPeople(args) {
         h("td", null, h("div", { class: "pcell" }, avatar(u.display_name || u.username, u.user_id, false, u.avatar_relpath),
           h("div", { style: "min-width:0" }, h("div", { class: "pn" }, u.display_name || "—", u.is_owner ? h("span", { class: "chip accent" }, "Owner") : null, u.best_friend ? h("span", { class: "chip warn", title: u.best_friend === 2 ? "In the best-friends list" : "In the extended best-friends list" }, "Best friend") : null),
             h("div", { class: "faint" }, u.username ? "@" + u.username : "no username stored")))),
-        h("td", null, h("div", { class: "sigs" }, relChip(u.friend_status), (u.signals || []).filter(x => x.mutual || x.kind !== "Friend emoji").slice(0, 3).map(x => h("span", { class: "chip" + (x.mutual ? " accent" : ""), title: x.kind }, x.label)))),
+        h("td", null, h("div", { class: "sigs" }, relChip(u.friend_status, u), (u.signals || []).filter(x => x.mutual || x.kind !== "Friend emoji").slice(0, 3).map(x => h("span", { class: "chip" + (x.mutual ? " accent" : ""), title: x.kind }, x.label)))),
         h("td", { class: "nowrap" }, u.birthday || ""),
         h("td", { class: "nowrap" }, u.added_ts ? fmtDate(u.added_ts) : ""), h("td", { class: "nowrap" }, u.added_me_ts ? fmtDate(u.added_me_ts) : ""),
         h("td", { class: "num" }, u.streak_len || ""), h("td", { class: "num" }, u.messages_sent ? fmtN(u.messages_sent) : ""));
@@ -124,7 +140,7 @@ async function vPeople(args) {
     h("option", { value: "fof", selected: PEOPLE.has === "fof" }, "Friend of a friend (their story was shown)"));
   render(); mkMore();
   return page(head("People", "Every Snapchat user the device knew about, with the relationship the app recorded. Open a person for their profile picture, birthday, every stored field and where each value comes from."),
-    tabs, tab[0] === "Friend (mutual)" ? h("p", { class: "note", style: "margin:12px 0 0" }, "Mutual means both sides added each other (friend link type 0).") : null,
+    holder, tabs, REL_NOTES[tab[0]] ? h("p", { class: "note", style: "margin:12px 0 0" }, REL_NOTES[tab[0]]) : null,
     PEOPLE.has === "mutual" ? h("p", { class: "note", style: "margin:12px 0 0" }, "These people carry a marker the app stored itself: “N+ mutual friends” as the reason they were suggested or how they added the owner, or a shared-best-friend emoji. The phone does not store which friends are mutual, only these markers.") : null,
     PEOPLE.has === "fof" ? h("p", { class: "note", style: "margin:12px 0 0" }, "The app marked a story from each of these people as “friend of a friend”: it showed the story to the owner because they share a friend, not because they are friends. The phone does not record which friend they share.") : null,
     h("div", { class: "facets", style: "margin-top:12px" }, input, has, sort, clearFilters(!!(PEOPLE.q || PEOPLE.has), () => { PEOPLE.q = ""; PEOPLE.has = ""; route(); }), info),
@@ -169,7 +185,7 @@ async function vPerson(args) {
   const name = u.display_name || u.username || w.name || uid;
   const fact = f => d.facts.find(x => x.field === f && x.grp.startsWith("Profile"));
   const flag = f => { const x = fact(f); return x && x.display === "Yes"; };
-  const chips = [relChip(u.friend_status)];
+  const chips = [relChip(u.friend_status, u)];
   if (u.is_owner) chips.unshift(h("span", { class: "chip accent" }, "Account owner"));
   if (u.best_friend) chips.push(h("span", { class: "chip warn" }, u.best_friend === 2 ? "Best friend" : "Extended best friend"));
   for (const [f, l] of [["isOfficial", "Official"], ["isPopular", "Popular"], ["isPlusSubscriber", "Snapchat+"], ["showVerifiedBadge", "Verified"], ["isAiChatbot", "AI chatbot"]]) if (flag(f)) chips.push(h("span", { class: "chip" }, l));
@@ -242,7 +258,7 @@ async function vPerson(args) {
   const mutualStatus = /mutual/i.test(u.friend_status || "");
   parts.push(sec("connections", "Connections", null,
     h("dl", { class: "kv" },
-      h("dt", null, "With the owner"), h("dd", null, relChip(u.friend_status), " ", mutualStatus ? "Both sides added each other." : u.is_owner ? "" : "Not a two-way friendship as stored on this device.", " ", provBtn(fsrc("friendLinkType") || u.source)),
+      h("dt", null, "With the owner"), h("dd", null, relChip(u.friend_status, u), " ", u.service ? u.service_note : mutualStatus ? "Both sides added each other." : u.is_owner ? "" : "Not a two-way friendship as stored on this device.", " ", provBtn(fsrc("friendLinkType") || u.source)),
       h("dt", null, "Markers stored by the app"), h("dd", null, d.signals.length ? h("div", { style: "display:grid;gap:6px" }, d.signals.map(x => h("div", { style: "display:flex;gap:8px;align-items:center;flex-wrap:wrap" },
         h("span", { class: "chip" + (x.mutual ? " accent" : "") }, x.label), h("span", { class: "faint", style: "font-size:12px" }, x.kind + (x.label !== x.raw ? " · stored as " + x.raw : "")), provBtn(x.source)))) : h("span", { class: "faint" }, "None stored.")),
       h("dt", null, "Shared group chats"), h("dd", null, shared.length ? shared.map(c => h("div", null, h("a", { href: "#/chats/" + c.conv_id }, c.display), h("span", { class: "faint" }, ` · ${fmtN(c.message_count)} messages`))) : h("span", { class: "faint" }, "None on this device.")),

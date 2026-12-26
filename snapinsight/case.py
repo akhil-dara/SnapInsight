@@ -58,6 +58,9 @@ CREATE TABLE IF NOT EXISTS media_files(
   context TEXT, external_key TEXT, linked_kind TEXT, linked_id TEXT, message_id INTEGER,
   first_seen_ts INTEGER, last_read_ts INTEGER, deleted_ts INTEGER, fragment INTEGER DEFAULT 0,
   width INTEGER, height INTEGER, extra TEXT, source TEXT);
+CREATE TABLE IF NOT EXISTS memory_files(
+  relpath TEXT PRIMARY KEY, role TEXT, size INTEGER, kind TEXT, width INTEGER, height INTEGER,
+  snap_id TEXT, object_id TEXT, basis TEXT, how TEXT, candidates INTEGER, could_be TEXT, source TEXT);
 CREATE TABLE IF NOT EXISTS events(
   id INTEGER PRIMARY KEY, ts INTEGER, kind TEXT, category TEXT, title TEXT, detail TEXT,
   actor TEXT, conv_id TEXT, ref TEXT, source TEXT);
@@ -83,6 +86,15 @@ CREATE TABLE IF NOT EXISTS user_facts(
   id INTEGER PRIMARY KEY, user_id TEXT, grp TEXT, field TEXT, label TEXT, raw TEXT,
   display TEXT, basis TEXT, note TEXT, source TEXT);
 CREATE INDEX IF NOT EXISTS ix_uf_user ON user_facts(user_id);
+CREATE TABLE IF NOT EXISTS vault_records(
+  id INTEGER PRIMARY KEY, state TEXT, hashed_passcode TEXT, master_key TEXT, master_key_iv TEXT, cost INTEGER,
+  copies INTEGER, source TEXT, locations TEXT, passcode TEXT, search TEXT);
+CREATE TABLE IF NOT EXISTS memory_media(
+  id INTEGER PRIMARY KEY, snap_id TEXT, role TEXT, object_id TEXT, url TEXT, key_b64 TEXT, iv_b64 TEXT,
+  key_basis TEXT, is_private INTEGER DEFAULT 0, marked_deleted INTEGER DEFAULT 0, size INTEGER, format TEXT,
+  captured_ts INTEGER, source TEXT);
+CREATE INDEX IF NOT EXISTS ix_memmedia_snap ON memory_media(snap_id);
+CREATE INDEX IF NOT EXISTS ix_memmedia_object ON memory_media(object_id);
 CREATE TABLE IF NOT EXISTS artifact_catalog(
   name TEXT PRIMARY KEY, title TEXT, category TEXT, description TEXT, source TEXT,
   rows INTEGER, columns TEXT, basis TEXT, sort_col TEXT);

@@ -361,7 +361,7 @@ function confirmDialog(title, points, okLabel) {
 }
 async function startFetch(opts, what) {
   const ok = await confirmDialog("Contact Snapchat's servers?", [
-    `The tool will request ${what} from Snapchat's content servers (hosts ending in sc-cdn.net) and decrypt it with the key stored in each message.`,
+    `The tool will request ${what} from Snapchat's content servers (hosts ending in sc-cdn.net) and decrypt it with the key stored in the evidence for each item.`,
     "It is a plain download. No account, password or token is used, nothing is sent to Snapchat's messaging service, and no message is marked opened or viewed.",
     "Like any web request, it shows this computer's network address to those servers.",
     "Files are saved in the case folder (remote_media), never in the evidence, and the run is written to the custody log.",
@@ -379,6 +379,8 @@ async function remotePanel() {
   const limit = h("select", { class: "field", "aria-label": "How many" }, h("option", { value: "" }, "All of them"), [50, 200, 1000].map(n => h("option", { value: n }, `The newest ${fmtN(n)}`)));
   const go = h("button", { class: "btn primary", type: "button", onclick: () => startFetch({ scope: scope.value, limit: limit.value ? +limit.value : "" }, limit.value ? `the newest ${fmtN(+limit.value)} media items` : "every media item in that group") }, icon("cloud"), "Download from Snapchat's servers…");
   const form = h("div", { class: "facets", style: "margin:0" }, scope, limit, go);
+  const savedLine = h("p", { class: "faint", style: "margin:0" });        // saved snaps are fetched from their own pages
+  savedLine.hidden = true;
   // Everything below is filled in place, so a download that is running never closes a list or resets a choice the examiner is making.
   const fill = async () => {
     const d = await api("/api/remote"), by = Object.fromEntries(d.summary.by_status.map(x => [x.status, x])), got = by.recovered || { n: 0, bytes: 0 };
@@ -386,6 +388,10 @@ async function remotePanel() {
     stats.replaceChildren(item("Asked so far", d.attempted), item("Recovered", got.n, fmtBytes(got.bytes || 0)), item("No longer on the servers", (by["not on server"] || { n: 0 }).n),
       ...(by.undecryptable ? [item("Not readable", by.undecryptable.n)] : []), item("Still to ask", d.todo.all));
     SCOPES.forEach(([v, l], i) => { scope.options[i].textContent = `${l} (${d.todo[v] ? `${fmtN(d.todo[v])} of ${fmtN(d.pool[v])} still to ask` : "all answered"})`; });
+    const sv = d.saved || { objects: 0 };
+    savedLine.hidden = !sv.objects;
+    if (sv.objects) savedLine.replaceChildren(`Memories and My Eyes Only are fetched from their own pages and are not counted here: ${fmtN(sv.fetched)} of ${fmtN(sv.objects)} stored objects fetched. `,
+      h("a", { href: "#/memories" }, "Open Memories"));
     const r = d.last_run;
     last.hidden = !r;
     if (r) {
@@ -417,7 +423,7 @@ async function remotePanel() {
   box.append(h("div", { class: "ph" }, icon("cloud"), h("h3", null, "Recover media from Snapchat's servers"), h("span", { style: "flex:1" }), h("span", { class: "chip warn" }, "uses the network")),
     h("div", { class: "pb", style: "display:grid;gap:12px" },
       h("p", { style: "margin:0;max-width:80ch" }, "Each message keeps its media's ID and decryption key even when the file is not on the phone. While Snapchat's servers still hold the file, the tool can download and decrypt it, including media of messages that were deleted from the phone. Snapchat removes server copies after its own retention period, so older items are usually gone."),
-      stats, last, running, form, files));
+      stats, last, running, form, savedLine, files));
   running.hidden = true;
   try { await fill(); await showFiles(); } catch (e) { stats.replaceChildren(h("div", { class: "err", role: "alert" }, "The download records could not be read: " + e.message)); }
   JOB.hooks.add(onJob);
@@ -458,7 +464,8 @@ async function vStories() {
           h("div", { class: "faint", style: "font-size:12px;margin-top:4px" }, "The app's own list of people who must not see My Story. ", basis("SCHEMA"), " ", provBtn(a.excluded[0].source))] : h("span", { class: "faint" }, "No one is listed.")),
         (a.postable || []).length ? [h("dt", null, "Places the owner can post to"), h("dd", null, a.postable.map(s => h("div", { style: "display:flex;gap:6px;align-items:center" }, s.plain, s.display_name && s.plain.indexOf(s.display_name) < 0 ? h("span", { class: "faint" }, "“" + s.display_name + "”") : null, +s.cached_story_snaps ? h("span", { class: "chip" }, fmtN(+s.cached_story_snaps) + " snaps cached") : null, provBtn(s._source))))] : null,
         a.quick_add ? [h("dt", null, "Shown in Quick Add"), h("dd", null, String(a.quick_add.value) === "1" ? "Yes" : "No", " ", provBtn(a.quick_add.source))] : null),
-        h("p", { class: "faint", style: "font-size:12px;margin:10px 0 0" }, "The device does not keep a list of who viewed the owner's own story posts, and no post of the owner's own story is cached in this case."))),
+        h("p", { class: "faint", style: "font-size:12px;margin:10px 0 0" }, (d.snaps || []).some(x => +x.is_mine) ? "Posts to the account holder's own story that the phone still holds are listed under Story snaps below, with the view counts it recorded. It does not keep a list of who viewed them."
+          : "The device does not keep a list of who viewed the account holder's own story posts, and no post of that story is cached in this case."))),
     h("div", { class: "panel" }, h("div", { class: "ph" }, icon("shield"), h("h3", null, "Private stories shared with selected people"), h("span", { class: "chip", style: "margin-left:auto" }, fmtN((a.private_in || []).length))),
       h("div", { class: "pb" }, (a.private_in || []).length ? [h("div", { class: "tablewrap", style: "max-height:320px" }, h("table", { class: "t" }, h("thead", null, h("tr", null, h("th", null, "Story"), h("th", null, "Created by"), h("th", null, "Created"), h("th", null, "Latest post"), h("th", null, ""))),
         h("tbody", null, a.private_in.map(s => h("tr", null, h("td", null, s.name || "(unnamed)", +s.private_flag ? h("span", { class: "chip", style: "margin-left:6px" }, "private") : null),
@@ -477,8 +484,10 @@ async function vStories() {
     d.stories.length ? [h("div", { class: "tablewrap", style: "max-height:none" }, h("table", { class: "t people" }, h("thead", null, h("tr", null, h("th", null, "Story of"), h("th", null, "Kind"), h("th", { class: "num" }, "Snaps cached"), h("th", null, "First post"), h("th", null, "Latest post"), h("th", null, "Shown because"), h("th", null, ""))), tb)), smore]
       : h("div", { class: "empty-state" }, h("h3", null, "No story matches these filters"), "Clear a filter to see more."),
     h("h2", null, "Story snaps cached on the device", h("span", { class: "cnt", style: "margin-left:8px;font-size:12px;font-weight:500;color:var(--ink-3)" }, fmtN(d.snaps.length))),
-    d.snaps.length ? h("div", { class: "tablewrap", style: "max-height:420px" }, h("table", { class: "t" }, h("thead", null, h("tr", null, h("th", null, "Story"), h("th", null, "Posted by"), h("th", null, "Kind"), h("th", null, "Media ID"), h("th", null, "Source"))),
-      bodyOf(d.snaps, s => h("tr", null, h("td", null, s.story_display_name || ""), h("td", null, s.poster_user_id ? h("a", { href: "#/person/" + s.poster_user_id }, s.poster_display_name || s.poster_user_id.slice(0, 8)) : (+s.is_mine ? "Owner" : "")), h("td", null, String(s.story_kind_name || "").toLowerCase()), h("td", { class: "mono" }, s.media_id || ""), h("td", null, provBtn(s._source)))))) : h("p", { class: "faint" }, "None."),
+    d.snaps.length ? h("div", { class: "tablewrap", style: "max-height:420px" }, h("table", { class: "t" }, h("thead", null, h("tr", null, h("th", null, "Story"), h("th", null, "Posted by"), h("th", null, "Posted"), h("th", null, "Type"), h("th", null, "Caption"), h("th", { class: "num" }, "Views"), h("th", null, "Kind"), h("th", null, "Source"))),
+      bodyOf(d.snaps, s => h("tr", null, h("td", null, s.story_display_name || ""), h("td", null, s.poster_user_id ? h("a", { href: "#/person/" + s.poster_user_id }, s.poster_display_name || s.poster_user_id.slice(0, 8)) : (+s.is_mine ? "Owner" : "")), h("td", { class: "nowrap" }, s.when ? isoShow(s.when) : ""), h("td", null, [String(s.snap_media_type_name || "").toLowerCase().replace(/^./, c => c.toUpperCase()), +s.display_seconds > 0 ? `${+s.display_seconds} s` : ""].filter(Boolean).join(" · ")),
+        h("td", { class: "wrap" }, s.caption || ""), h("td", { class: "num" }, s.friend_view_count != null && s.friend_view_count !== "" ? fmtN(+s.friend_view_count) : ""),
+        h("td", null, String(s.story_kind_name || "").toLowerCase()), h("td", null, provBtn(s._source)))))) : h("p", { class: "faint" }, "None."),
     h("h2", null, "Watched in Discover and Spotlight", h("span", { class: "cnt", style: "margin-left:8px;font-size:12px;font-weight:500;color:var(--ink-3)" }, fmtN(d.views.length))),
     d.views.length ? h("div", { class: "tablewrap", style: "max-height:420px" }, h("table", { class: "t" }, h("thead", null, h("tr", null, h("th", null, "Started"), h("th", null, "Creator"), h("th", null, "Title"), h("th", null, "Kind"), h("th", { class: "num" }, "Watched"), h("th", null, "To the end"), h("th", null, "Source"))),
       bodyOf(d.views, v => h("tr", null, h("td", { class: "nowrap" }, fmtTs(+v.view_start_ms)), h("td", null, v.creator_display_name || ""), h("td", { class: "wrap" }, v.title || ""), h("td", null, String(v.type_name || "").toLowerCase().replace(/_/g, " ")), h("td", { class: "num" }, v.view_duration_ms ? (v.view_duration_ms / 1000).toFixed(1) + " s" : ""), h("td", null, +v.fully_viewed ? "yes" : ""), h("td", null, provBtn(v._source)))))) : h("p", { class: "faint" }, "None."));
@@ -499,7 +508,12 @@ async function vTraces() {
     cell("Media referenced only", fmtN(d.media.referenced_only), "address and key stored, file not cached", "#/recovery"),
     cell("Cache entries whose file is gone", fmtN(d.media.claims_without_file), null, "#/artifacts/chat_media_claims_without_file"),
     cell("Cache deletions recorded", fmtN(d.media.tombstones), null, "#/artifacts/cache_tombstones"),
-    cell("Rows recovered in other databases", fmtN(d.other_rows.reduce((a, x) => a + x.n, 0)), d.other_rows.map(x => `${fmtN(x.n)} ${x.status}`).join(" · "), "#/recovered", true));
+    (() => {      // what was recovered about the person leads; app state and downloaded content are named with their size, not added to it
+      const og = d.other_groups || [], of = id => (og.find(x => x.id === id) || { rows: 0 }).rows;
+      const rest = [["other", "not classified"], ["app", "app state"], ["catalogue", "content catalogue"]].filter(([id]) => of(id)).map(([id, l]) => `${fmtN(of(id))} ${l}`);
+      return og.length ? cell("Account-data rows recovered in other databases", fmtN(of("account")), rest.length ? "also " + rest.join(" · ") : null, "#/recovered", true)
+        : cell("Rows recovered in other databases", fmtN(d.other_rows.reduce((a, x) => a + x.n, 0)), d.other_rows.map(x => `${fmtN(x.n)} ${x.status}`).join(" · "), "#/recovered", true);
+    })());
   const gapT = h("div", { class: "tablewrap", style: "max-height:460px" }, h("table", { class: "t" },
     h("thead", null, h("tr", null, h("th", null, "Conversation"), h("th", { class: "num" }, "Stored"), h("th", { class: "num" }, "Numbers seen"), h("th", { class: "num" }, "Not stored"), h("th", { class: "num" }, "Before the first"), h("th", null, "Largest gap"))),
     bodyOf(n.conversations, g => h("tr", { class: "clickable", onclick: () => location.hash = "#/chats/" + g.conv_id },

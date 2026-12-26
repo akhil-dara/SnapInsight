@@ -42,7 +42,9 @@ def build_parser():
                                     "extraction that contains it (the archive is only read)")
     a.add_argument("--case", required=True, help="output case folder (created if missing)")
     a.add_argument("--no-recovery", action="store_true", help="skip deleted-record carving (faster)")
-    a.add_argument("--deep", action="store_true", help="also carve very large databases (>100 MB)")
+    a.add_argument("--deep", action="store_true",
+                   help="also search very large databases (>100 MB) and the tables of content the app downloaded "
+                        "(publisher stories, Discover cards, lens lists) for deleted rows; slower")
     a.add_argument("--hash-archive", action="store_true",
                    help="also SHA-256 the whole archive (once per case, alongside the analysis; a 300 GB archive takes minutes on "
                         "an SSD and up to an hour on a USB disk). Off by default: the extracted app folder is always hashed file by file")
@@ -54,10 +56,12 @@ def build_parser():
     s.add_argument("--no-browser", action="store_true")
     v = sub.add_parser("verify", help="re-hash evidence and compare with the intake manifest")
     v.add_argument("case")
-    fm = sub.add_parser("fetch-media", help="OPTIONAL, uses the network: fetch message media from Snapchat's CDN and decrypt it")
+    fm = sub.add_parser("fetch-media", help="OPTIONAL, uses the network: fetch message media, Memories or My Eyes Only items "
+                                           "from Snapchat's CDN and decrypt them")
     fm.add_argument("case")
-    fm.add_argument("--scope", choices=["missing", "deleted", "all"], default="missing",
-                    help="missing = not cached on the phone (default); deleted = media of deleted messages; all")
+    fm.add_argument("--scope", choices=["missing", "deleted", "all", "memories", "vault"], default="missing",
+                    help="message media: missing = not cached on the phone (default); deleted = of deleted messages; all. "
+                         "memories = every stored object of every saved snap; vault = the items in My Eyes Only")
     fm.add_argument("--conversation", help="only this conversation id")
     fm.add_argument("--message", type=int, help="only this message (case message id)")
     fm.add_argument("--limit", type=int, default=100, help="most media items to ask for in this run (default 100; 0 = all of them)")
@@ -65,6 +69,14 @@ def build_parser():
                     help="also ask again for items the servers no longer had, or that could not be decrypted")
     fm.add_argument("--i-understand-this-contacts-snapchat-servers", dest="ack", action="store_true",
                     help="required: confirms that the tool may send requests to *.sc-cdn.net")
+    vt = sub.add_parser("vault", help="My Eyes Only: what the evidence holds about the vault, the passcode, the stored hash")
+    vt.add_argument("case")
+    vt.add_argument("--search", action="store_true", help="search for the passcode: every four-digit code, the likely ones first")
+    vt.add_argument("--wordlist", metavar="FILE", help="try the candidates in this text file, one a line (for a passphrase)")
+    vt.add_argument("--check", action="store_true", help="check a passcode you were given; it is asked for, not taken from the command line")
+    vt.add_argument("--export-hash", metavar="FILE", help="save the stored hash (bcrypt) for password-recovery software; logged in custody")
+    vt.add_argument("--record", type=int, help="work on this vault record only (default: every record)")
+    vt.add_argument("--show", action="store_true", help="print a passcode that was found")
     r = sub.add_parser("report", help="write an offline HTML report")
     r.add_argument("case")
     r.add_argument("--out")
@@ -139,6 +151,14 @@ def main(argv=None):
         if st["left"]:
             print("Run the same command again to ask for the rest.")
             sys.exit(3)
+    elif args.cmd == "vault":
+        from snapinsight import vaultcmd
+        given = None
+        if args.check:
+            import getpass
+            given = getpass.getpass("Passcode to check (not shown): ") if sys.stdin.isatty() else sys.stdin.readline().rstrip("\r\n")
+        sys.exit(vaultcmd.run(_case_db(args.case), search=args.search, wordlist=args.wordlist, check=given, export_hash=args.export_hash,
+                              show=args.show, record=args.record))
     elif args.cmd == "serve":
         from snapinsight.server.app import serve
         serve(_case_db(args.case), port=args.port, open_browser=not args.no_browser)

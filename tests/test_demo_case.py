@@ -200,6 +200,63 @@ class DemoCase(unittest.TestCase):
         sends = self.api.memory_sends({})["by_capture"][str(cap)]
         self.assertEqual([s["message_id"] for s in sends], [mid])
 
+    # ---- My Eyes Only, timers, favourites, cached Memories files, the app's own accounts ---------------
+    def test_demo_case_vault_record_and_its_passcode(self):
+        from snapinsight import vault
+        rows = [dict(r) for r in self.db.execute("select state, cost, hashed_passcode, master_key, passcode from vault_records")]
+        self.assertEqual([(r["state"], r["cost"], r["passcode"]) for r in rows], [("live", 6, None)], "nothing is searched during an import")
+        self.assertTrue(vault.check(self.demo.VAULT_PASSCODE, rows[0]["hashed_passcode"]), "the demo's passcode is a four-digit code a search finds")
+        self.assertTrue(self.demo.VAULT_PASSCODE.isdigit() and len(self.demo.VAULT_PASSCODE) == 4)
+        v = json.loads(self.db.execute("select value from meta where key='vault'").fetchone()[0])
+        self.assertEqual((v["items"], v["wrapped"], v["unwrapped"], v["agree"], v["differ"]), (3, 3, 3, 3, 0))
+        self.assertEqual(v["originals_marked_deleted"], 1, "a snap moved into the vault leaves its original row, marked deleted")
+
+    def test_demo_case_vault_items_are_on_the_server_stand_in(self):
+        from snapinsight import remote
+        import base64
+        cdn = os.path.join(self.tmp, "demo", "demo_cdn")
+        index = json.load(open(os.path.join(cdn, "index.json"), encoding="utf-8"))
+        rows = [r for r in self.db.execute("select object_id, key_b64, iv_b64, role from memory_media where is_private=1 and marked_deleted=0")]
+        self.assertGreaterEqual(len([r for r in rows if r["role"] == "media"]), 3)
+        for r in rows:
+            data = open(os.path.join(cdn, index[r["object_id"]]), "rb").read()
+            pt, ok = remote.unpad(remote.aes_cbc_decrypt(base64.b64decode(r["key_b64"]), base64.b64decode(r["iv_b64"]), data))
+            self.assertTrue(ok, r["role"])
+
+    def test_demo_case_memories_have_favourites_timers_and_a_file_tied_to_its_record(self):
+        rows = {r["snap_id"]: r for r in self.api.memories({})["rows"]}
+        self.assertGreaterEqual(sum(r["favorite"] for r in rows.values()), 2)
+        self.assertTrue(any(r["no_limit"] for r in rows.values()) and any(not r["no_limit"] and r["duration"] for r in rows.values()))
+        linked = [r for r in rows.values() if r["files"]]
+        self.assertGreaterEqual(len(linked), 2)
+        self.assertEqual({f["basis"] for r in linked for f in r["files"]}, {"INFER"})
+        self.assertGreaterEqual(self.api.memory_files({})["several"] + self.api.memory_files({})["none"], 1, "and one file that is honestly left without a record")
+
+    def test_demo_case_snap_timers_and_a_heart_reaction(self):
+        labels = set()
+        hearts = 0
+        for r in self.db.execute("select details, reactions from messages where kind='snap'"):
+            pb = (json.loads(r["details"] or "{}")).get("playback")
+            if pb:
+                labels.add(pb["label"])
+        for r in self.db.execute("select reactions from messages where reactions is not null"):
+            hearts += sum(1 for x in json.loads(r["reactions"]) if x.get("label") == "Heart")
+        self.assertTrue({"3 s", "10 s", "No limit"} <= labels, labels)
+        self.assertTrue(labels & {"Loops", "Plays once"}, labels)
+        self.assertGreaterEqual(hearts, 1)
+
+    def test_demo_case_own_story_posts_are_on_the_timeline(self):
+        n = self.db.execute("select count(*) from events where kind='story_posted'").fetchone()[0]
+        self.assertGreaterEqual(n, 1)
+
+    def test_demo_case_the_apps_own_accounts_and_suggestions_are_set_apart(self):
+        d = self.api.people({})
+        self.assertEqual(d["groups"]["service"], 2)
+        self.assertGreaterEqual(d["groups"]["suggested"], 5)
+        names = [u["display_name"] for u in d["people"]]
+        self.assertNotIn("Team Snapchat", names)
+        self.assertNotIn(self.demo.P["kabir"]["display_name"], names, "the account holder is named above the list")
+
 
 class DemoAssetPool(unittest.TestCase):
     def test_snaps_never_use_cameo_frames_or_the_selfie(self):

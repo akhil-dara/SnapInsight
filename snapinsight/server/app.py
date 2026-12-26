@@ -25,7 +25,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional, Tuple
 
-from .. import __version__, proto
+from .. import __version__, enums, proto, recovered_groups, sensitive
 from .provenance import Resolver
 from ..remote import RemoteStore
 
@@ -310,6 +310,10 @@ class Api:
                 counts[t] = self.db().execute(f"select count(*) from {t}").fetchone()[0]
             except sqlite3.Error:
                 counts[t] = 0
+        try:        # the recovered rows that are about the account holder; the rest is app state and downloaded content
+            counts["recovered_account"] = recovered_groups.account_rows(self.q("select db, tbl, count(*) n from recovered group by 1,2"))
+        except sqlite3.Error:
+            counts["recovered_account"] = 0
         msg = self._sq("""select sum(recovery_status='live') live, sum(recovery_status='deleted') deleted,
                           sum(recovery_status='earlier-version') versions, sum(kind='snap') snaps,
                           sum(kind='snap' and recovery_status<>'live') snaps_rec, sum(kind='text' and recovery_status<>'live') texts_rec,
@@ -708,8 +712,96 @@ class Api:
     MEMORY_TYPE = {0: "Photo", 1: "Video", 2: "Video, no sound"}   # DATA: from Memories and sent snaps with the same capture time
 
     def memories(self, p):
-        """Every Memory with its place (offline name, INFER), its own time zone, the app and device that made it, and the
-        chats it was sent to; plus time away from home and the app / device history.  Cached per case."""
+        """Every Memory with its place (offline name, INFER), its own time zone, the app and device that made it, the
+        chats it was sent to and the files cached for it; plus time away from home and the app / device history."""
+        d = self._memories_base()
+        links = self._memory_file_links()["by_snap"]         # not cached: a fetch from the servers can confirm a link later
+        objects = self._memory_objects()
+        for r in d["rows"]:
+            r["files"] = links.get(r["snap_id"], [])
+            # the list carries only what it shows of each stored object; a long list of them is sent on every visit
+            r["objects"] = [{k: o[k] for k in ("role", "status", "type", "path", "size", "key_basis") if o.get(k) is not None}
+                            for o in objects.get(r["snap_id"], [])]
+        d["server"] = self._saved_totals(objects)
+        return d
+
+    def _saved_object_ids(self) -> set:
+        """Ids of the stored objects of saved snaps (Memories and My Eyes Only).  Fetched copies of them share one
+        store with message media, and are shown on their own pages."""
+        if not hasattr(self, "_saved_ids"):
+            self._saved_ids = {r["object_id"] for r in self.q("select object_id from memory_media")} if self._has("memory_media") else set()
+        return self._saved_ids
+
+    def _saved_totals(self, objects: Optional[Dict[str, List[Dict]]] = None) -> Dict:
+        every = {o["object_id"]: o for objs in (self._memory_objects() if objects is None else objects).values() for o in objs}
+        return {"objects": len(every), "fetched": sum(o["status"] == "recovered" for o in every.values()),
+                "gone": sum(o["status"] == "not on server" for o in every.values())}
+
+    def _memory_objects(self, private_only: bool = False) -> Dict[str, List[Dict]]:
+        """The stored objects (media, thumbnail, overlay) of each saved snap, with what a fetch from the servers
+        found.  Never a key or an address: a page gets the role, the size and the state."""
+        if not self._has("memory_media"):
+            return {}
+        rows = self.q("select snap_id, role, object_id, size, format, key_basis from memory_media"
+                      + (" where is_private=1" if private_only else "") + " order by id")
+        got = self.remote.get([o["object_id"] for o in rows]) if self.remote.exists() else {}
+        out: Dict[str, List[Dict]] = {}
+        for o in rows:
+            rem = got.get(o["object_id"]) or {}
+            out.setdefault(o["snap_id"], []).append({
+                "role": o["role"], "object_id": o["object_id"], "size": o["size"], "format": o["format"], "key_basis": o["key_basis"],
+                "status": rem.get("status") or "not asked", "type": rem.get("type"), "path": rem.get("path"),
+                "fetched_utc": rem.get("fetched_utc")})
+        return out
+
+    def _memory_file_links(self):
+        """Cached Memories files and the record each belongs to.
+
+        The import links a media file to the one stored object it fits (INFER).  Here a file whose SHA-256 equals that
+        of a copy fetched from the servers is linked to that object's record as a fact (DATA), whatever the import
+        concluded: the same bytes are the same picture."""
+        if not self._has("memory_files"):
+            return {"files": [], "by_snap": {}}
+        files = self.q("""select f.relpath, f.role, f.size, f.kind, f.width, f.height, f.snap_id, f.object_id, f.basis, f.how,
+                          f.candidates, f.could_be, m.sha256, m.type from memory_files f left join media_files m on m.relpath=f.relpath
+                          order by f.relpath""")
+        fetched = {}
+        if self.remote.exists() and self._has("memory_media"):
+            objs = {r["object_id"]: r for r in self.q("select object_id, snap_id, role, marked_deleted from memory_media order by marked_deleted desc")}
+            c = self.remote.db()
+            try:
+                for mid, sha in c.execute("select media_id, plain_sha256 from remote_media where status='recovered' and plain_sha256 is not null"):
+                    if mid in objs:
+                        fetched[sha] = objs[mid]
+            finally:
+                c.close()
+        by_snap: Dict[str, List[Dict]] = {}
+        for f in files:
+            hit = fetched.get(f["sha256"]) if f["sha256"] else None
+            if hit:
+                f.update(snap_id=hit["snap_id"], object_id=hit["object_id"], basis="DATA",
+                         how="Same SHA-256 as the copy fetched from Snapchat's servers for this Memory: the same bytes.")
+            f["could_be"] = self._j(f["could_be"]) or []
+            f["state"] = "linked" if f["snap_id"] else "several" if f["candidates"] else "none"
+            if f["snap_id"]:
+                by_snap.setdefault(f["snap_id"], []).append({k: f[k] for k in ("relpath", "role", "size", "type", "basis", "how")})
+        return {"files": files, "by_snap": by_snap}
+
+    def memory_files(self, p):
+        """The Memories files cached on the phone, each with the record it belongs to or why it has none."""
+        files = self._memory_file_links()["files"]
+        when = {r["snap_id"]: r for r in self._memories_base()["rows"]}
+        for f in files:
+            m = when.get(f["snap_id"]) if f["snap_id"] else None
+            f["captured_ts"] = m["captured_ts"] if m else None
+            f["my_eyes_only"] = bool(m and m["my_eyes_only"])
+        media = [f for f in files if f["role"] == "media"]
+        return {"files": files, "total": len(media), "linked": sum(f["state"] == "linked" for f in media),
+                "several": sum(f["state"] == "several" for f in media), "none": sum(f["state"] == "none" for f in media),
+                "confirmed": sum(f["basis"] == "DATA" for f in files)}
+
+    def _memories_base(self):
+        """The Memories list without the cached files.  Cached per case."""
         if getattr(self, "_memories_cache", None) is not None:
             return self._memories_cache
         if not self._has_col("a_memories", "snap_id"):
@@ -744,6 +836,7 @@ class Api:
                          "duration": r.get("duration"), "width": r.get("width"), "height": r.get("height"),
                          "latitude": r.get("latitude"), "longitude": r.get("longitude"), "place": pl,
                          "my_eyes_only": r.get("is_private") in (1, "1"), "favorite": r.get("is_favorite") in (1, "1"),
+                         "no_limit": r.get("is_infinite_duration") in (1, "1"), "marked_deleted": r.get("has_deleted") in (1, "1"),
                          "camera_roll": bool(r.get("camera_roll_id")), "device": travel.parse_user_agent(r.get("snap_create_user_agent")),
                          "sent": sends.get(str(cap), []) if cap else [], "source": r.get("_source")})
         rows.sort(key=lambda x: -(x["captured_ts"] or 0))
@@ -1112,11 +1205,22 @@ class Api:
         if q:
             where.append("(lower(username) like ? or lower(display_name) like ? or user_id like ?)")
             args += [f"%{q}%"] * 3
+        service = list(enums.SERVICE_ACCOUNTS)
+        not_service = "user_id not in (%s)" % ",".join("?" * len(service))
         if st:
             where.append("friend_status=?")
             args.append(st)
-        if not st and p.get("scope") != "all" and not p.get("has"):
-            where.append("friend_status not in ('Suggested','Known user (no friend link)')")
+            if st == "Friend (mutual)":             # the friends someone made; the app's own two accounts have their own list
+                where.append(not_service)
+                args += service
+        elif p.get("scope") == "service":
+            where.append("user_id in (%s)" % ",".join("?" * len(service)))
+            args += service
+        elif p.get("scope") != "all" and not p.get("has"):
+            # the default list: everyone the account holder has a relationship with.  Not the holder, not the app's
+            # own accounts, not the accounts the app merely suggested or knows of.
+            where.append("friend_status not in ('Suggested','Known user (no friend link)') and coalesce(is_owner,0)=0 and " + not_service)
+            args += service
         cols = {r[1] for r in self.db().execute("pragma table_info(users)")}
         more = ", avatar_relpath, birthday_month, birthday_day" if "avatar_relpath" in cols else ", null avatar_relpath, null birthday_month, null birthday_day"
         if p.get("has") == "picture":
@@ -1150,10 +1254,23 @@ class Api:
         for r in rows:
             r["messages_sent"] = msgc.get(r["user_id"], 0)
             r["signals"] = [{"label": x["label"], "mutual": x["mutual"], "kind": x["kind"]} for x in sig.get(r["user_id"], [])]
+            r["service"] = r["user_id"] in enums.SERVICE_ACCOUNTS
+            if r["service"]:
+                r["service_note"] = enums.SERVICE_NOTE
         statuses = self.q("select friend_status s, count(*) n from users group by 1 order by 2 desc")
+        one = lambda sql, a=(): self.db().execute(sql, a).fetchone()[0]
+        n_service = one("select count(*) from users where user_id in (%s)" % ",".join("?" * len(service)), service)
+        groups = {"friends": one("select count(*) from users where friend_status='Friend (mutual)' and " + not_service, service),
+                  "service": n_service, "suggested": one("select count(*) from users where friend_status='Suggested'"),
+                  "known": one("select count(*) from users where friend_status='Known user (no friend link)'"),
+                  "relationships": one("select count(*) from users where friend_status not in ('Suggested','Known user (no friend link)') "
+                                       "and coalesce(is_owner,0)=0 and " + not_service, service),
+                  "everyone": one("select count(*) from users")}
+        holder = self.q("select user_id, username, display_name" + more + " from users where is_owner=1 limit 1")
         tot = self.q("""select count(*) total, count(avatar_relpath) pictures, count(birthday) birthdays from users""")[0] \
             if "avatar_relpath" in cols else {"total": self.db().execute("select count(*) from users").fetchone()[0], "pictures": 0, "birthdays": 0}
-        return {"people": rows, "statuses": statuses, "matched": matched, "total": tot["total"], "with_picture": tot["pictures"],
+        return {"people": rows, "statuses": statuses, "groups": groups, "holder": holder[0] if holder else None,
+                "matched": matched, "total": tot["total"], "with_picture": tot["pictures"],
                 "with_birthday": tot["birthdays"],
                 "with_mutual": sum(1 for v in sig.values() if any(x["mutual"] for x in v))}
 
@@ -1163,6 +1280,8 @@ class Api:
         u = self.q("select * from users where user_id=?", (uid,))
         user = u[0] if u else {"user_id": uid, "friend_status": "Not in the friends database"}
         user["extra"] = self._j(user.get("extra"))
+        if uid in enums.SERVICE_ACCOUNTS:           # the app's own account, not a friend anyone made
+            user["service"], user["service_note"] = True, enums.SERVICE_NOTE
         facts = self.q("""select grp, field, label, raw, display, basis, note, source from user_facts
                           where user_id=? order by id""", (uid,)) if self._has("user_facts") else []
         pics = self.q("""select * from user_pictures where user_id=?
@@ -1487,7 +1606,8 @@ class Api:
 
     def remote_status(self, p):
         """What a download could ask for, what has been answered so far, and how the last run ended."""
-        owner, status = self.owner, self.remote.statuses()
+        saved = self._saved_object_ids()                  # shown on the Memories and My Eyes Only pages, not counted here
+        owner, status = self.owner, {m: s for m, s in self.remote.statuses().items() if m not in saved}
         pool = dict.fromkeys(("all", "missing", "deleted", "with_stored_address", "received", "sent", "conversation"), 0)
         todo = dict.fromkeys(pool, 0)                     # of these, the ones the next run would ask for
         for mid, *group in self.db().execute("""
@@ -1500,8 +1620,8 @@ class Api:
             for k, member in zip(pool, group):
                 pool[k] += member
                 todo[k] += member and ask
-        return {"summary": self.remote.summary(), "pool": pool, "todo": todo, "attempted": len(status),
-                "job": self.remote_job(p), "last_run": self._last_run()}
+        return {"summary": self.remote.summary(exclude=saved), "pool": pool, "todo": todo, "attempted": len(status),
+                "saved": self._saved_totals(), "job": self.remote_job(p), "last_run": self._last_run()}
 
     def _last_run(self) -> Optional[Dict]:
         """How the last download run of this case ended.  Read from the custody log, so it outlives the program."""
@@ -1526,7 +1646,9 @@ class Api:
         if not self.remote.exists():
             return {"total": 0, "rows": []}
         c = self.remote.db()
-        recs = {r["media_id"]: dict(r) for r in c.execute("select media_id, type, path, members, plain_size from remote_media where status='recovered'")}
+        saved = self._saved_object_ids()                  # a Memory or a vault item is shown on its own page
+        recs = {r["media_id"]: dict(r) for r in c.execute("select media_id, type, path, members, plain_size from remote_media where status='recovered'")
+                if r["media_id"] not in saved}
         c.close()
         first: Dict[str, Dict] = {}
         for r in self.db().execute("""select mm.media_id, m.id, m.conv_id, m.sender_id, m.created_ts, m.recovery_status from message_media mm
@@ -1548,7 +1670,7 @@ class Api:
             return {"error": "The examiner must confirm that the tool may contact Snapchat's servers."}
         if self._job.get("running"):
             return {"error": "A download run is already in progress."}
-        scope = body.get("scope") if body.get("scope") in ("missing", "deleted", "all") else "missing"
+        scope = body.get("scope") if body.get("scope") in ("missing", "deleted", "all", "memories", "vault") else "missing"
         try:                                   # no number given means "all of them"; the run can be stopped at any time
             limit = max(1, int(body.get("limit"))) if body.get("limit") else None
         except (TypeError, ValueError):
@@ -1629,6 +1751,220 @@ class Api:
     def remote_stop(self, body):
         self.stop_download()
         return {"ok": True}
+
+    # ------------------------------------------------------------ My Eyes Only (see snapinsight/vault.py)
+    VAULT_FIELDS = {"hash": "hashed_passcode", "master_key": "master_key", "master_key_iv": "master_key_iv", "passcode": "passcode"}
+    VAULT_FIELD_NAMES = {"hashed_passcode": "passcode hash", "master_key": "master key", "master_key_iv": "master key IV", "passcode": "passcode"}
+
+    def _vault_records(self) -> List[Dict]:
+        if not self.q("select 1 from sqlite_master where type='table' and name='vault_records'"):
+            return []                                    # a case made before 1.3.1
+        return self.q("select * from vault_records order by id")
+
+    @staticmethod
+    def _shown(value, raw_bytes: Optional[int] = None) -> Dict:
+        """What a page may know about a secret without being given it."""
+        if not value:
+            return {"present": False}
+        out = {"present": True, "length": len(value), "fingerprint": hashlib.sha256(str(value).encode("utf-8")).hexdigest()[:12]}
+        if raw_bytes:
+            out["bytes"] = raw_bytes
+        return out
+
+    def vault(self, p):
+        """The vault for the My Eyes Only page: records, items and the state of any search.  No hash, key or passcode
+        is in this answer; a page asks for one value at a time with a POST (vault_reveal)."""
+        from .. import vault as V
+        summary = self._j(self.meta("vault")) or {}
+        records = []
+        for r in self._vault_records():
+            done = self._j(r["search"]) or {}
+            code = r["passcode"]
+            pc = ({"state": "found", "kind": self._passcode_kind(code)} if code
+                  else {"state": done.get("outcome") or "not searched"})
+            # The order of candidates is public, so the place and the time at which a passcode was found would give it
+            # away.  They are told only with the passcode itself (vault_reveal).
+            told = ("of", "engine", "method", "utc") if code else ("tried", "of", "seconds", "engine", "method", "utc")
+            pc.update({k: done[k] for k in told if done.get(k) is not None})
+            records.append({"id": r["id"], "state": r["state"], "cost": r["cost"], "copies": r["copies"], "source": r["source"],
+                            "locations": self._j(r["locations"]) or [], "hash": self._shown(r["hashed_passcode"]),
+                            "master_key": self._shown(r["master_key"], 32), "master_key_iv": self._shown(r["master_key_iv"], 16),
+                            "passcode": pc})
+        items = []
+        if self._has_col("a_memories", "snap_id") and self._has_col("a_memories", "is_private"):
+            objects = self._memory_objects(private_only=True)
+            deleted = "has_deleted" if self._has_col("a_memories", "has_deleted") else "0"
+            cached = self._memory_file_links()["by_snap"]          # the item's picture or video, when the phone still holds it
+            for m in self.q(f"select * from a_memories where is_private in (1, '1') and coalesce({deleted}, 0) in (0, '0')"):
+                try:
+                    cap = int(float(m.get("snap_capture_time") or m.get("capture_ts") or m.get("create_time") or 0)) or None
+                    mt = int(m["media_type"]) if m.get("media_type") not in (None, "") else None
+                except (TypeError, ValueError):
+                    cap, mt = None, None
+                items.append({"snap_id": m.get("snap_id"), "captured_ts": cap, "saved_ts": m.get("create_time"), "time_zone": m.get("time_zone_id"),
+                              "type": self.MEMORY_TYPE.get(mt, ""), "format": m.get("format"), "width": m.get("width"), "height": m.get("height"),
+                              "duration": m.get("duration"), "favorite": m.get("is_favorite") in (1, "1"),
+                              "has_wrapped_key": m.get("has_encrypted_media_key") in (1, "1"), "has_clear_key": m.get("has_media_key") in (1, "1"),
+                              "moved_from": m.get("copy_from_snap_id") or None, "objects": objects.get(m.get("snap_id"), []),
+                              "files": cached.get(m.get("snap_id"), []), "no_limit": m.get("is_infinite_duration") in (1, "1"),
+                              "source": m.get("_source")})
+            items.sort(key=lambda x: -(x["captured_ts"] or 0))
+        return {"set_up": bool(summary.get("set_up")), "summary": summary, "records": records, "items": items,
+                "engines": V.engines(), "passphrase_rule": V.PASSPHRASE_RULE, "job": self.vault_job(p)}
+
+    def _vault_row(self, body) -> Optional[Dict]:
+        try:
+            rid = int(body.get("id"))
+        except (TypeError, ValueError):
+            return None
+        return next((r for r in self._vault_records() if r["id"] == rid), None)
+
+    def _vault_write(self, rec_id: int, passcode: Optional[str], search: Optional[Dict], action: str, detail: Dict):
+        """Keep a result in the case and log it.  The log names the record by a fingerprint of its hash, never a secret."""
+        from ..case import Case, jdump as _dump
+        case = Case(self.case_path)
+        try:
+            if search is not None:
+                case.db.execute("update vault_records set passcode=coalesce(?, passcode), search=? where id=?",
+                                (passcode, _dump(search), rec_id))
+            case.custody(action, detail)
+            case.commit()
+        finally:
+            case.close()
+
+    @staticmethod
+    def _passcode_kind(code: str) -> str:
+        """The class of a passcode, for a list: never its length beyond what the class says."""
+        return "a four-digit passcode" if len(code) == 4 and code.isdigit() else "a passphrase"
+
+    def vault_reveal(self, body):
+        """One secret of one vault record, for a field the examiner chose to show, copy or save."""
+        rec, col = self._vault_row(body), self.VAULT_FIELDS.get(str(body.get("field")))
+        if not rec or not col:
+            return {"error": "unknown record or field"}
+        if not rec[col]:
+            return {"value": rec[col]}
+        about = {"record": rec["id"], "state": rec["state"], "hash_fingerprint": self._shown(rec["hashed_passcode"]).get("fingerprint")}
+        if body.get("purpose") == "export" and col == "hashed_passcode":
+            self._vault_write(rec["id"], None, None, "vault-hash-exported",
+                              {**about, "format": "bcrypt, as stored", "note": "the passcode hash left the tool at the examiner's request"})
+        else:       # shown on the screen or copied: the log says which value and when, never the value
+            self._vault_write(rec["id"], None, None, "vault-secret-shown",
+                              {**about, "field": self.VAULT_FIELD_NAMES[col], "note": "shown or copied at the examiner's request; the value is not written to this log"})
+        if col == "passcode":       # with the passcode itself: where in the list it stood, which says as much as the passcode
+            done = self._j(rec["search"]) or {}
+            return {"value": rec[col], "found_at": {k: done[k] for k in ("tried", "of", "seconds", "basis") if done.get(k) is not None}}
+        return {"value": rec[col]}
+
+    def _vault_hints(self) -> List[str]:
+        """The account's own details, from which people often take a code: date of birth, phone numbers, names."""
+        out: List[str] = []
+        for u in self.q("select username, display_name, birthday, phone from users where is_owner=1"):
+            out += [str(v) for v in u.values() if v]
+        if self._has_col("a_account_fields", "value"):
+            for r in self.q("select field, value from a_account_fields"):
+                if re.search(r"birth|phone|mobile|year|user", str(r.get("field") or ""), re.I) and r.get("value"):
+                    out.append(str(r["value"]))
+        return out
+
+    def vault_job(self, p=None):
+        return {**getattr(self, "_vault_search", {"running": False}), "now": time.time()}
+
+    def vault_stop(self, body=None):
+        stop = getattr(self, "_vault_stop", None)
+        if stop is not None:
+            stop.set()
+        return {"ok": True}
+
+    @property
+    def searching_vault(self) -> bool:
+        return bool(getattr(self, "_vault_search", {}).get("running"))
+
+    def stop_vault_search(self, wait_s: float = 20) -> bool:
+        """End a running passcode search and wait until it has written its end to the custody log.  -> it has ended."""
+        if not self.searching_vault:
+            return True
+        self.vault_stop()
+        end = time.time() + wait_s
+        while self.searching_vault and time.time() < end:
+            time.sleep(0.05)
+        return not self.searching_vault
+
+    def vault_search(self, body):
+        """Search for the passcode of one record in the background.  Without ``candidates`` (text, one per line) every
+        four-digit code is tried: numbers from the account's own details first, then the usual choices, then the rest."""
+        from .. import vault as V
+        if getattr(self, "_vault_search", {}).get("running"):
+            return {"error": "A search is already running."}
+        rec = self._vault_row(body)
+        if not rec or not rec["hashed_passcode"]:
+            return {"error": "unknown record"}
+        text = body.get("candidates")
+        if isinstance(text, str) and text.strip():
+            seen, cands = set(), []
+            for line in text.replace("\r", "").split("\n")[:2_000_000]:
+                if line and line not in seen and len(line) <= 256:
+                    seen.add(line)
+                    cands.append((line, "from the list the examiner gave"))
+            method = "list given by the examiner"
+        else:
+            cands, method = V.four_digit_candidates(self._vault_hints()), "every four-digit code"
+        engine = body.get("engine") if body.get("engine") in V.engines() else V.engines()[0]
+        stop = self._vault_stop = threading.Event()
+        job = self._vault_search = {"id": secrets.token_hex(4), "running": True, "record": rec["id"], "method": method, "engine": engine,
+                                    "tried": 0, "of": len(cands), "started": time.time(), "finished": None, "outcome": None, "rate": None,
+                                    "kind": None, "message": ""}
+
+        def progress(tried, of):
+            took = time.time() - job["started"]
+            job.update(tried=tried, rate=round(tried / took, 1) if took > 0.2 else None)
+
+        def work():
+            res = {"found": None, "tried": 0, "of": len(cands), "cancelled": False, "seconds": 0.0, "engine": engine, "basis": None}
+            try:
+                res = V.search(rec["hashed_passcode"], cands, progress=progress, stop=stop, engine=engine)
+                outcome = "found" if res["found"] else ("stopped" if res["cancelled"] else "not found")
+                kept = {"outcome": outcome, "kind": V.describe(res), "tried": res["tried"], "of": res["of"], "seconds": res["seconds"],
+                        "engine": res["engine"], "basis": res["basis"], "method": method,
+                        "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+                logged = {"record": rec["id"], "state": rec["state"], "hash_fingerprint": self._shown(rec["hashed_passcode"])["fingerprint"],
+                          "method": method, "candidates": res["of"], "outcome": outcome, "engine": res["engine"],
+                          "kind": self._passcode_kind(res["found"]) if res["found"] else kept["kind"]}
+                if res["found"]:    # where and when it was found would give it away: the order of candidates is public
+                    logged["note"] = ("computed on this computer from the stored hash; the passcode is not written to this log, "
+                                      "nor is its place among the candidates or the time it took")
+                else:
+                    logged.update(tried=res["tried"], seconds=res["seconds"],
+                                  note="computed on this computer from the stored hash")
+                self._vault_write(rec["id"], res["found"], kept, "vault-passcode-search", logged)
+                job.update(outcome=outcome, kind=logged["kind"], tried=None if res["found"] else res["tried"], message="")
+            except Exception as e:                       # shown to the examiner
+                job.update(outcome="error", message=f"{type(e).__name__}: {e}")
+            finally:
+                end = time.time()           # a found passcode leaves no duration behind either: it would place it in the list
+                job.update(running=False, finished=end, **({"started": end, "rate": None} if job.get("outcome") == "found" else {}))
+        threading.Thread(target=work, daemon=True, name="snapinsight-vault-search").start()
+        return {"ok": True}
+
+    def vault_check(self, body):
+        """Is this the passcode?  For one the examiner was given (by the account holder, or from other evidence)."""
+        from .. import vault as V
+        rec, code = self._vault_row(body), body.get("passcode")
+        if not rec or not rec["hashed_passcode"] or not isinstance(code, str) or not code or len(code) > 256:
+            return {"error": "unknown record, or no passcode given"}
+        engine = body.get("engine") if body.get("engine") in V.engines() else V.engines()[0]
+        ok = V.check(code, rec["hashed_passcode"], engine=engine)
+        about = {"record": rec["id"], "state": rec["state"], "hash_fingerprint": self._shown(rec["hashed_passcode"])["fingerprint"],
+                 "outcome": "matches" if ok else "does not match", "engine": engine,
+                 "note": "a passcode given to the examiner was compared with the stored hash; it is not written to this log"}
+        if ok:
+            self._vault_write(rec["id"], code, {"outcome": "found", "kind": self._passcode_kind(code), "of": 1, "engine": engine,
+                                                "method": "given to the examiner and checked",
+                                                "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())},
+                              "vault-passcode-check", about)
+        else:
+            self._vault_write(rec["id"], None, None, "vault-passcode-check", about)
+        return {"match": ok}
 
     # ------------------------------------------------------------ deleted content and the traces it leaves
     def traces(self, p):
@@ -1728,6 +2064,7 @@ class Api:
         cat = {r["name"]: r["rows"] for r in self.q("select name, rows from artifact_catalog")}
         empty_convs = self.db().execute("select count(*) from conversations where message_count=0 and recovered_count=0").fetchone()[0]
         other = self.q("select status, count(*) n, count(distinct db) dbs from recovered group by 1")
+        other_groups = recovered_groups.arrange(self.q("select db, tbl, status, count(*) n from recovered group by 1,2,3"))[1]
         self._traces = {
             "recovered": {"by_kind": rec, "by_origin": origin, "by_conversation": rec_conv,
                           "total": sum(r["n"] for r in rec)},
@@ -1737,7 +2074,7 @@ class Api:
             "empty_conversations": empty_convs,
             "media": {"claims_without_file": cat.get("chat_media_claims_without_file", 0), "tombstones": cat.get("cache_tombstones", 0),
                       "referenced_only": self.db().execute("select count(*) from message_media where file_relpath is null").fetchone()[0]},
-            "other_rows": other, "calls_recovered": self.db().execute("select count(*) from calls where status<>'live'").fetchone()[0]
+            "other_rows": other, "other_groups": other_groups, "calls_recovered": self.db().execute("select count(*) from calls where status<>'live'").fetchone()[0]
             if self._has("calls") else 0}
         return self._traces
 
@@ -2030,8 +2367,12 @@ class Api:
         out["audience"] = self.story_audience()
         if self._has("a_story_snaps"):
             try:
-                out["snaps"] = self.q("""select story_display_name, story_kind_name, poster_user_id, poster_display_name, is_mine,
-                                         snap_id, media_id, _source from a_story_snaps""")
+                have = self._cols("a_story_snaps")
+                more = [c for c in ("when", "caption", "snap_media_type_name", "display_seconds", "expiration_timestamp", "friend_view_count",
+                                    "friend_screenshot_count", "viewed") if c in have]
+                out["snaps"] = self.q("select story_display_name, story_kind_name, poster_user_id, poster_display_name, is_mine, "
+                                      "snap_id, media_id, _source" + "".join(f', "{c}"' for c in more) + " from a_story_snaps"
+                                      + (' order by "when" desc' if "when" in have else ""))
             except sqlite3.Error:
                 pass
         if self._has("a_discover_views"):
@@ -2336,22 +2677,43 @@ class Api:
             if p.get("status"):
                 where += " and status=?"
                 args.append(p["status"])
-            if p.get("q"):
-                where += " and (preview like ? or data like ?)"
-                args += [f"%{p['q']}%"] * 2
             off, lim = int(p.get("offset") or 0), min(int(p.get("limit") or 300), 5000)
-            total = self.db().execute(f"select count(*) from recovered where {where}", args).fetchone()[0]
-            rows = self.q(f"""select id, db, tbl, status, origin, location, confidence, rowid_, preview from recovered
-                              where {where} order by status, origin, id limit ? offset ?""", args + [lim, off])
-        summary = self.q("select db, tbl, status, count(*) n from recovered group by 1,2,3 order by 4 desc")
+            if sensitive.TABLE.search(p["table"]) and p.get("q"):
+                # every value of this table is a credential: a search over it would tell whether a guessed value is there
+                rows, total = [], 0
+            else:
+                if p.get("q"):
+                    where += " and (preview like ? or data like ?)"
+                    args += [f"%{p['q']}%"] * 2
+                total = self.db().execute(f"select count(*) from recovered where {where}", args).fetchone()[0]
+                rows = self.q(f"""select id, db, tbl, status, origin, location, confidence, rowid_, preview, data from recovered
+                                  where {where} order by status, origin, id limit ? offset ?""", args + [lim, off])
+            for r in rows:      # a case from an earlier version may hold credentials in these rows: they are masked as they are read
+                r["preview"] = self._recovered_preview(r["tbl"], r.pop("data"), r["preview"])
+        summary, groups = recovered_groups.arrange(self.q("select db, tbl, status, count(*) n from recovered group by 1,2,3"))
         msgs = self.q("""select origin, recovery_status, kind, count(*) n from messages
                          where recovery_status<>'live' group by 1,2,3 order by 4 desc""")
-        return {"rows": rows, "total": total if rows or p.get("table") else 0, "summary": summary, "messages": msgs}
+        left = self.q("select value from meta where key='recovery_left_out'")
+        left = (self._j(left[0]["value"]) if left else None) or {}
+        return {"rows": rows, "total": total if rows or p.get("table") else 0, "summary": summary, "groups": groups, "messages": msgs,
+                "left_out": {"tables": left.get("tables") or [], "deep": bool(left.get("deep")), "known": bool(left)}}
+
+    def _recovered_preview(self, table, data, stored):
+        """The one-line preview of a recovered row, with credentials masked whatever the case stored."""
+        vals = self._j(data)
+        if not isinstance(vals, dict):
+            return stored
+        kept = sensitive.scrub(table, vals)
+        if kept == vals:
+            return stored
+        return "; ".join(f"{k}={str(v)[:60]}" for k, v in kept.items() if v not in (None, "", 0))[:400]
 
     def recovered_row(self, p):
         r = self.q("select * from recovered where id=?", (int(p["id"]),))
         if r:
-            r[0]["data"] = self._j(r[0]["data"])
+            vals = self._j(r[0]["data"])
+            r[0]["preview"] = self._recovered_preview(r[0]["tbl"], r[0]["data"], r[0]["preview"])
+            r[0]["data"] = sensitive.scrub(r[0]["tbl"], vals) if isinstance(vals, dict) else vals
         return r[0] if r else {}
 
     def artifacts(self, p):
@@ -2510,7 +2872,8 @@ ROUTES = {"/api/overview": "overview", "/api/conversations": "conversations", "/
           "/api/evidence": "evidence", "/api/verify_file": "verify_file", "/api/search": "search",
           "/api/session": "session", "/api/tags": "tags", "/api/provenance": "provenance",
           "/api/person_xrefs": "person_xrefs", "/api/index": "index", "/api/groups": "groups", "/api/msglist": "msglist",
-          "/api/analytics": "analytics", "/api/calls": "calls", "/api/traces": "traces", "/api/account": "account", "/api/calendar": "calendar", "/api/media_usage": "media_usage", "/api/ai_bitmoji": "ai_bitmoji", "/api/export_status": "export_status", "/api/remote": "remote_status", "/api/remote_job": "remote_job", "/api/remote_media": "remote_media", "/api/media_recovery": "media_recovery", "/api/stories": "stories"}
+          "/api/analytics": "analytics", "/api/calls": "calls", "/api/traces": "traces", "/api/account": "account", "/api/calendar": "calendar", "/api/media_usage": "media_usage", "/api/ai_bitmoji": "ai_bitmoji", "/api/export_status": "export_status",
+          "/api/vault": "vault", "/api/memory_files": "memory_files", "/api/vault_job": "vault_job", "/api/remote": "remote_status", "/api/remote_job": "remote_job", "/api/remote_media": "remote_media", "/api/media_recovery": "media_recovery", "/api/stories": "stories"}
 
 
 CSP = ("default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; "
@@ -2595,6 +2958,8 @@ def dispatch(api: Api, method: str, path: str, params: Dict[str, str], body: Opt
                 return 200, "application/json", json.dumps(api.remote_fetch(data)).encode(), {}
             if path == "/api/remote_stop":
                 return 200, "application/json", json.dumps(api.remote_stop(data)).encode(), {}
+            if path in ("/api/vault_reveal", "/api/vault_search", "/api/vault_stop", "/api/vault_check"):
+                return 200, "application/json", json.dumps(getattr(api, path[5:])(data), default=_jd).encode(), {}
             if path == "/api/export_package":
                 return 200, "application/json", json.dumps(api.export_package(data), default=_jd).encode(), {}
             return 404, "application/json", b'{"error":"unknown"}', {}
@@ -2663,6 +3028,8 @@ def dispatch(api: Api, method: str, path: str, params: Dict[str, str], body: Opt
             with open(tp, "rb") as fh:
                 data = fh.read()
             return 200, "image/png" if data.startswith(b"\x89PNG") else "image/jpeg", data, {}
+        if path.startswith("/api/"):                     # an address no page asks for with GET: never the app shell
+            return 404, "application/json", b'{"error":"unknown"}', {}
         # static front-end
         rel = "/index.html" if path in ("/", "") else path
         full = os.path.normpath(os.path.join(STATIC, rel.lstrip("/")))

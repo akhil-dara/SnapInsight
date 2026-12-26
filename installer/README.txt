@@ -5,10 +5,10 @@ Forensic analysis of Snapchat data acquired from Android phones. Point it at the
 extraction (the com.snapchat.android folder, a folder that contains it, or a
 zip / tar archive of the phone) and it builds a case you can browse: chats with
 who opened, saved and replayed each snap, deleted messages rebuilt from the
-databases, media, people, calls, places, stories and a full timeline. Every
-item shows where on the phone it came from. The evidence is only ever read,
-and the program never uses the network unless you start the one optional
-media download yourself.
+databases, media, people, calls, Memories, the My Eyes Only vault, places,
+stories and a full timeline. Every item shows where on the phone it came
+from. The evidence is only ever read, and the program never uses the network
+unless you start an optional download from Snapchat's servers yourself.
 
 First five minutes
 ------------------
@@ -33,6 +33,7 @@ snapinsight-cli.exe sits beside SnapInsight.exe:
   snapinsight-cli ingest <evidence> --case <case-folder>
   snapinsight-cli verify <case-folder>
   snapinsight-cli report <case-folder>
+  snapinsight-cli vault <case-folder> --search
   snapinsight-cli --help
 
 Where things are kept

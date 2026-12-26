@@ -1727,7 +1727,7 @@ class RecordCarver:
 
     def carve(self, con: sqlite3.Connection, tables: Optional[Sequence[str]] = None,
               include_freeblocks: bool = True, include_indexes: bool = True,
-              thorough: Optional[bool] = None) -> List[CarvedRow]:
+              thorough: Optional[bool] = None, skip_foreign_images: bool = False) -> List[CarvedRow]:
         """Rows of ``tables`` (default: all) that are no longer live, or live in another version.
 
         ``include_freeblocks``: search unallocated space.  ``include_indexes``: also read the index
@@ -1738,6 +1738,15 @@ class RecordCarver:
         the run time.  Default: on when ``tables`` names the tables of interest, off for a sweep over
         every table of a database (then free space is searched only in the current image of each
         table page, and intact cells everywhere).
+
+        ``skip_foreign_images``: for a store of downloaded content of which only a few tables are asked for.
+        Do not search the free space of an old page image (a superseded WAL frame, a journal image, a released
+        page) whose intact rows all belong to tables that were left out: it is a page of one of those tables as
+        it once was.  Do not search a released page that is not laid out as a table page either: it held the
+        inside of a large value.  A content store keeps such pages by the ten thousand, and searching each from
+        end to end for remnants of the few tables asked for is nearly all of the work.  What is given up is a
+        remnant of a wanted row lying in a page that the content has used since.  The current page of a table
+        left out is never searched either way; with every table asked for, the first rule changes nothing.
 
         The cells of a page that is part of a table (or index) as SQLite reads it now are the live rows
         and are not read at all.
@@ -1776,11 +1785,10 @@ class RecordCarver:
 
         ix_cache: Dict[tuple, Optional[IndexInfo]] = {}
 
-        def index_of(pgno: int, types: List[int], certain: Optional[str]) -> Optional[IndexInfo]:
-            """Index an entry on this page image belongs to (None = not ours / ambiguous)."""
+        def index_raw(pgno: int, types: List[int], certain: Optional[str]) -> Optional[IndexInfo]:
+            """Index an entry on this page image belongs to, of any table (None = ambiguous)."""
             if certain is not None:
-                ix = self.indexes[certain]
-                return ix if ix.table in wanted_set else None
+                return self.indexes[certain]
             hints = (ixown_latest.get(pgno), ixown_main.get(pgno))
             ck = (tuple(types), hints)
             if ck not in ix_cache:
@@ -1788,8 +1796,15 @@ class RecordCarver:
                 ix = next((y for y in m if y.name in hints), None)
                 if ix is None and len(m) == 1:
                     ix = m[0]
-                ix_cache[ck] = ix if ix is not None and ix.table in wanted_set else None
+                ix_cache[ck] = ix
             return ix_cache[ck]
+
+        def index_of(pgno: int, types: List[int], certain: Optional[str]) -> Optional[IndexInfo]:
+            """Index an entry on this page image belongs to (None = not ours / ambiguous)."""
+            ix = index_raw(pgno, types, certain)
+            return ix if ix is not None and ix.table in wanted_set else None
+
+        image_tables: Dict[tuple, set] = {}      # page image -> tables whose rows (or index entries) are intact in it
 
         ix_cells_done = set()
 
@@ -1798,17 +1813,20 @@ class RecordCarver:
             the index as SQLite reads it now, its entries belong to live rows)."""
             if not wanted_ix:
                 return
-            if not live:
-                index_cells(page, pgno, prefix, certain, get, released)
-            if not include_freeblocks or not thorough:
-                return
             if certain is not None:
                 ixs = [self.indexes[certain]]
             else:
                 hints = [x for x in dict.fromkeys((ixown_latest.get(pgno), ixown_main.get(pgno))) if x is not None]
                 ixs = [self.indexes[x] for x in hints] if hints else all_ix
+            if skip_foreign_images and not any(ix.table in wanted_set for ix in ixs):
+                return                           # a page of an index of a table that was left out
+            whose = index_cells(page, pgno, prefix, certain, get, released) if not live else None
+            if not include_freeblocks or not thorough:
+                return
             if not any(ix.table in wanted_set for ix in ixs):
                 return
+            if skip_foreign_images and whose and not (whose & wanted_set):
+                return                           # every intact entry of this image is of a table that was left out
             for off, ix, vals, rebuilt in self._scan_index_free(page, pgno, ixs, con):
                 if ix.table not in wanted_set:
                     continue
@@ -1816,10 +1834,12 @@ class RecordCarver:
                 entries.append((ix, vals, origin, f"index {ix.name} " + free_fmt % off))
 
         def index_cells(page, pgno, prefix, certain, get, released):
+            """-> the tables whose index entries are intact in this image (the wanted and the others)."""
             ik = (pgno, hash(page), "index", certain, released is None)
             if ik in images_done:
-                return
+                return image_tables.get(ik, set())
             images_done.add(ik)
+            whose = image_tables[ik] = set()
             ctx = (certain, ixown_latest.get(pgno), ixown_main.get(pgno))
             for cp, plen, i, local, ovfl, _end in self._iter_index_cells(page, pgno):
                 local_bytes = page[i:i + local]
@@ -1831,7 +1851,10 @@ class RecordCarver:
                 h = _record_header(payload)
                 if h is None:
                     continue
-                ix = index_of(pgno, h[1], certain)
+                any_ix = index_raw(pgno, h[1], certain)
+                if any_ix is not None:
+                    whose.add(any_ix.table)
+                ix = any_ix if any_ix is not None and any_ix.table in wanted_set else None
                 if ix is None:
                     continue
                 vals = _decode_values(h[1], payload, h[0], enc)
@@ -1841,15 +1864,31 @@ class RecordCarver:
                 entries.append((ix, vals, origin, f"index {ix.name} {prefix} cell@{cp:#x}"))
                 if not ovfl:
                     ix_cells_done.add((ctx, local_bytes))
+            return whose
 
         def is_index_page(page, pgno) -> bool:
             h = 100 if pgno == 1 else 0
             return len(page) > h and page[h] in (2, 10)
 
+        # the tables a record of n values can be a row of: exactly n columns, or more columns of which the
+        # last may have been added after the row was written (looked up once per record, so built once)
+        exact_n: Dict[int, List[TableInfo]] = {}
+        short_n: Dict[int, List[TableInfo]] = {}
+        for ti in all_ti:
+            exact_n.setdefault(len(ti.columns), []).append(ti)
+            for w in ti.widths():
+                if w < len(ti.columns):
+                    short_n.setdefault(w, []).append(ti)
+
         def owner_of(pgno: int, types: List[int], certain: Optional[str]) -> Optional[str]:
             """Table a record on this page image belongs to (None = not ours / ambiguous)."""
+            t = owner_raw(pgno, types, certain)
+            return t if t in wanted_set else None
+
+        def owner_raw(pgno: int, types: List[int], certain: Optional[str]) -> Optional[str]:
+            """Table a record on this page image belongs to, wanted or not (None = ambiguous)."""
             if certain is not None:
-                return certain if certain in wanted_set else None
+                return certain
             # Ownership at the time this image was written is not known (the page may have belonged
             # to another table).  A table that owns the page in another image is preferred when the
             # record fits it exactly; otherwise the record must fit exactly ONE table of the schema.
@@ -1857,9 +1896,8 @@ class RecordCarver:
             # COLUMN): then it must fit the leading columns and store at least the columns that
             # cannot have been added later.
             n = len(types)
-            m = [ti.name for ti in all_ti if len(ti.columns) == n and _fits(ti, types)]
-            short = [ti.name for ti in all_ti if n in ti.widths() and n < len(ti.columns)
-                     and _fits(ti, types, exact=False)]
+            m = [ti.name for ti in exact_n.get(n, ()) if _fits(ti, types)]
+            short = [ti.name for ti in short_n.get(n, ()) if _fits(ti, types, exact=False)]
             hints = [x for x in (own_latest.get(pgno), own_main.get(pgno)) if x is not None]
             t = next((x for x in hints if x in m), None) or next((x for x in hints if x in short), None)
             if t is None and len(m) + len(short) == 1:
@@ -1867,7 +1905,7 @@ class RecordCarver:
             if t is None and not m and not short:
                 # the hinted table with values of an unusual storage class (same column count)
                 t = next((x for x in hints if len(self.tables[x].columns) == n), None)
-            return t if t in wanted_set else None
+            return t
 
         out: List[CarvedRow] = []
         seen: Dict[tuple, int] = {}
@@ -1900,10 +1938,13 @@ class RecordCarver:
         cells_done = set()
 
         def do_cells(page, pgno, base, prefix, certain, get, released):
+            """-> the tables whose rows are intact in this image (the wanted and the others)."""
             ik = (pgno, hash(page), released is None)
             if ik in images_done:                # byte-identical image of this page already read
-                return
+                return image_tables.get(ik, set())
             images_done.add(ik)
+            whose = image_tables[ik] = set()
+            foreign = 0
             ctx = (certain, own_latest.get(pgno), own_main.get(pgno), base)
             ovfl_seen = set()
             for cp, plen, rowid, i, local, ovfl, _end in self._iter_cells(page, pgno):
@@ -1918,6 +1959,16 @@ class RecordCarver:
                 h = _record_header(local_bytes)
                 if h is None and not ovfl:
                     continue
+                if h is not None:
+                    # whose row it is can be told from the header alone: a row of a table that was not asked for
+                    # is not completed or decoded
+                    t = owner_raw(pgno, h[1], certain)
+                    if t and t not in wanted_set:
+                        whose.add(t)
+                        foreign += 1
+                        if skip_foreign_images and foreign >= 3 and not (whose & wanted_set):
+                            break                # a page of a table left out, as it once was: so are its other rows
+                        continue
                 payload, trust = self._complete(local_bytes, ovfl, plen - local, get, released)
                 if payload is None:
                     continue
@@ -1940,15 +1991,23 @@ class RecordCarver:
                     rec = _decode_values(h[1], payload, h[0], enc)
                 if rec is None:
                     continue
-                t = owner_of(pgno, h[1], certain)
-                if not t:
+                t = owner_raw(pgno, h[1], certain)
+                if t:
+                    whose.add(t)
+                if not t or t not in wanted_set:
                     continue
                 emit(t, rowid, rec, origin, f"{prefix} cell@{cp:#x}", suspect)
                 if not ovfl:
                     cells_done.add((ctx, rowid, local_bytes))
+            return whose
 
         def do_free(page, pgno, fmt, tabs, get, released, rivals=()):
             if not include_freeblocks or not tabs:
+                return
+            if skip_foreign_images and rivals and page[100 if pgno == 1 else 0] != 13:
+                # Nobody's table page now, and not laid out as one: it held the inside of a large value (an
+                # overflow page) or was cleared.  In a store of downloaded content these are the content's own
+                # pages by the thousand, with no row in them.
                 return
             for c in self._scan_free(page, pgno, tabs, rivals, memo=released is nothing_free):
                 n_local = c.local - c.hlen       # body bytes stored in this page
@@ -2008,13 +2067,16 @@ class RecordCarver:
 
         bin_cols: Dict[str, set] = {}
 
-        def scan_tables(pgno: int, certain: Optional[str]) -> Tuple[List[TableInfo], Sequence[TableInfo]]:
-            """(tables to search for in the free space of a page image, rival tables)."""
+        def scan_tables(pgno: int, certain: Optional[str], whose=None) -> Tuple[List[TableInfo], Sequence[TableInfo]]:
+            """(tables to search for in the free space of a page image, rival tables).  ``whose``: the tables
+            whose rows are intact in the image."""
             if certain is not None:
                 return ([self.tables[certain]] if certain in wanted_set else []), ()
             hints = [x for x in (own_latest.get(pgno), own_main.get(pgno)) if x is not None]
             if hints:
                 return [self.tables[x] for x in dict.fromkeys(hints) if x in wanted_set], ()
+            if skip_foreign_images and whose and not (whose & wanted_set):
+                return [], ()                    # a page of a table that was left out, as it once was
             return wanted_ti, all_ti
 
         def latest_get(p):
@@ -2038,14 +2100,15 @@ class RecordCarver:
                 else:
                     do_index(f.data, f.pgno, prefix, prefix + " cell@%#x", None, get, None)
                 continue
+            whose = None
             if certain is None:                  # (the current image of a table page holds the live rows)
-                do_cells(f.data, f.pgno, "wal-frame", prefix, certain, get, None)
+                whose = do_cells(f.data, f.pgno, "wal-frame", prefix, certain, get, None)
             if is_latest:
                 if certain is not None or thorough:
-                    tabs, rivals = scan_tables(f.pgno, certain)
+                    tabs, rivals = scan_tables(f.pgno, certain, whose)
                     do_free(f.data, f.pgno, f"page {f.pgno} free space @%#x", tabs, latest_get, free_latest, rivals)
             elif thorough:
-                tabs, rivals = scan_tables(f.pgno, None)
+                tabs, rivals = scan_tables(f.pgno, None, whose)
                 do_free(f.data, f.pgno, prefix + " cell@%#x", tabs, get, nothing_free, rivals)
 
         # 1b) rollback-journal page images: the pages as they were before a transaction changed them
@@ -2066,9 +2129,9 @@ class RecordCarver:
             if is_index_page(j.data, j.pgno):
                 do_index(j.data, j.pgno, prefix, prefix + " cell@%#x", None, jget, None)
                 continue
-            do_cells(j.data, j.pgno, "journal", prefix, None, jget, None)
+            whose = do_cells(j.data, j.pgno, "journal", prefix, None, jget, None)
             if thorough:
-                tabs, rivals = scan_tables(j.pgno, None)
+                tabs, rivals = scan_tables(j.pgno, None, whose)
                 do_free(j.data, j.pgno, prefix + " cell@%#x", tabs, jget, nothing_free, rivals)
 
         # 2) main-file image of every page that is (or, through the WAL, has become) a table page
@@ -2079,6 +2142,7 @@ class RecordCarver:
                 continue
             done_main.add(p)
             current = p not in self._latest_pos          # no newer copy in the WAL
+            whose = None
             if p in own_main:
                 certain = own_main[p]
                 if not (current and own_latest.get(p) == certain):   # else: the live rows
@@ -2088,11 +2152,11 @@ class RecordCarver:
                 # that had been released
                 certain = None
                 on_free = p in free_main[0] or p in free_main[1]
-                do_cells(page, p, "freelist" if on_free else "main-file", f"main file page {p}", None,
-                         main_get, free_main)
+                whose = do_cells(page, p, "freelist" if on_free else "main-file", f"main file page {p}", None,
+                                 main_get, free_main)
             if current and certain is not None or thorough:
                 fmt = f"page {p} free space @%#x" if current else f"main file page {p} free space @%#x"
-                tabs, rivals = scan_tables(p, certain)
+                tabs, rivals = scan_tables(p, certain, whose)
                 do_free(page, p, fmt, tabs, main_get, free_main, rivals)
 
         # 2b) main-file image of every page that is (or has become) an index page
@@ -2118,9 +2182,9 @@ class RecordCarver:
                 do_index(page, p, f"freelist page {p}", f"freelist page {p} free space @%#x", None,
                          latest_get, free_latest)
                 continue
-            do_cells(page, p, "freelist", f"freelist page {p}", None, latest_get, free_latest)
+            whose = do_cells(page, p, "freelist", f"freelist page {p}", None, latest_get, free_latest)
             if thorough:
-                tabs, rivals = scan_tables(p, None)
+                tabs, rivals = scan_tables(p, None, whose)
                 do_free(page, p, f"freelist page {p} free space @%#x", tabs, latest_get, free_latest, rivals)
         for p in morder:                         # free in the main-file image, changed since in the WAL
             if p in done_main:
@@ -2133,9 +2197,9 @@ class RecordCarver:
                 do_index(page, p, f"main file page {p}", f"main file page {p} free space @%#x", None,
                          main_get, free_main)
                 continue
-            do_cells(page, p, "freelist", f"main file page {p}", None, main_get, free_main)
+            whose = do_cells(page, p, "freelist", f"main file page {p}", None, main_get, free_main)
             if thorough:
-                tabs, rivals = scan_tables(p, None)
+                tabs, rivals = scan_tables(p, None, whose)
                 do_free(page, p, f"main file page {p} free space @%#x", tabs, main_get, free_main, rivals)
 
         self._classify(con, out)

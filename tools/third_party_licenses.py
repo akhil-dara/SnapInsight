@@ -13,7 +13,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # what the Windows build bundles (see snapinsight.spec); optional ones are skipped when not installed
 DISTRIBUTIONS = ["PySide6_Essentials", "PySide6_Addons", "PySide6", "shiboken6", "pillow", "cryptography", "cffi",
-                 "pycparser", "pyinstaller"]
+                 "pycparser", "bcrypt", "pyinstaller"]
 NAMES = re.compile(r"(licen[cs]e|copying|notice|authors)[^/]*$", re.I)
 
 

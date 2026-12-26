@@ -689,23 +689,28 @@ function linkRow(links, full) {
     h("span", { class: "host" }, hostOf(u)), full ? h("span", { class: "mono url" }, u) : null,
     h("button", { class: "btn sm", "aria-label": "Copy link " + u, title: "Copy the full address", onclick: e => { e.stopPropagation(); copyText(u, "Link copied"); } }, icon("copy"), full ? "Copy" : null))));
 }
-// Reactions: an emoji reaction stores the emoji; a Bitmoji reaction stores only a number that picks the Bitmoji
-// animation (the app passes it to BitmojiChatReactionMetadata), so it is shown as a number, never guessed as an emoji.
-function reactWhat(r) { return r.emoji ? r.emoji : (r.intention != null ? "Bitmoji reaction " + r.intention : "reaction"); }
+// Reactions: an emoji reaction stores the emoji; a built-in (Bitmoji) reaction stores only a type number that picks
+// the animation (the app passes it to BitmojiChatReactionMetadata).  A type is drawn only when an example names it
+// (type 1 is the heart); any other type is shown by its number, never guessed as an emoji.
+function reactWhat(r) {
+  if (r.emoji) return r.emoji;
+  if (r.intention == null) return "reaction";
+  return r.glyph && r.label ? `${r.label} (built-in reaction, type ${r.intention})` : "Bitmoji reaction, type " + r.intention;
+}
 function reactionChips(list) {
   const groups = new Map();
   for (const r of list) { const k = r.emoji || "b" + r.intention; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(r); }
   return h("div", { class: "reacts" }, [...groups.values()].map(g => {
     const names = g.map(r => r.who ? (r.who.owner ? "Owner" : r.who.name) : "unknown");
     return h("span", { class: "react", title: names.join(", ") + " · " + reactWhat(g[0]) },
-      g[0].emoji ? h("span", { class: "emo" }, g[0].emoji) : h("span", { class: "bmr" }, icon("smile"), g[0].intention),
+      g[0].emoji || g[0].glyph ? h("span", { class: "emo" }, g[0].emoji || g[0].glyph) : h("span", { class: "bmr" }, icon("smile"), g[0].intention),
       h("span", null, g.length > 2 ? `${names[0].split(" ")[0]} +${g.length - 1}` : names.map(n => n.split(" ")[0]).join(", ")));
   }));
 }
 function reactionTable(list, source) {
   return h("div", null, h("table", { class: "t" }, h("thead", null, h("tr", null, h("th", null, "Who"), h("th", null, "Reaction"), h("th", { class: "num" }, "Reaction ID"))),
-    h("tbody", null, list.map(r => h("tr", null, h("td", null, personChip(r.who)), h("td", null, r.emoji ? h("span", { style: "font-size:18px" }, r.emoji) : "Bitmoji reaction " + r.intention, " ", basis(r.emoji ? "DATA" : "APK")), h("td", { class: "num mono" }, r.reaction_id ?? "—"))))),
-    h("p", { class: "faint", style: "font-size:11.5px;margin:8px 0 0" }, "Message record, field 6.14: one entry per person, each with the user, the reaction and a reaction ID. No time is stored. A Bitmoji reaction stores a number that selects the animation; the app does not keep a name for it on the phone. In a group every member's reaction is its own entry."),
+    h("tbody", null, list.map(r => h("tr", null, h("td", null, personChip(r.who)), h("td", null, r.emoji || r.glyph ? h("span", { style: "font-size:18px" }, r.emoji || r.glyph) : null, r.emoji ? null : " " + reactWhat(r), " ", basis(r.emoji || r.glyph ? "DATA" : "APK")), h("td", { class: "num mono" }, r.reaction_id ?? "—"))))),
+    h("p", { class: "faint", style: "font-size:11.5px;margin:8px 0 0" }, "Message record, field 6.14: one entry per person, each with the user, the reaction and a reaction ID. No time is stored. A built-in (Bitmoji) reaction stores a type number that selects the animation; the app keeps no name for it on the phone. Type 1 is the heart (a reaction documented as a heart in a public reference image is stored as type 1); other types are shown by number. In a group every member's reaction is its own entry."),
     h("div", { style: "margin-top:6px" }, provBtn(source)));
 }
 // Header note for a chat with an account that was removed or deleted, with any likely new account.

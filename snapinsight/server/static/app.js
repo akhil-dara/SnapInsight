@@ -43,6 +43,8 @@ const ICONS = {
   link: '<path d="M10 14a4 4 0 0 0 6 0l3-3a4 4 0 0 0-6-6l-1 1"/><path d="M14 10a4 4 0 0 0-6 0l-3 3a4 4 0 0 0 6 6l1-1"/>',
   copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/>',
   key: '<circle cx="8" cy="15" r="4"/><path d="m11 12 9-9M17 6l3 3"/>',
+  lock: '<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
+  clock: '<circle cx="12" cy="13" r="7.5"/><path d="M12 9v4l2.5 2M9.5 3h5"/>',
   smile: '<circle cx="12" cy="12" r="9"/><path d="M8.5 14.5a4.5 4.5 0 0 0 7 0M9 9.5h.01M15 9.5h.01"/>',
   user: '<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
   reply: '<path d="M10 8 4 13l6 5"/><path d="M4 13h10a6 6 0 0 1 6 6"/>',
@@ -395,7 +397,7 @@ function thumbUrl(rel) { return "/thumb?rel=" + encodeURIComponent(rel); }
 const NAV = [
   ["Case", [["overview", "Dashboard", "overview"], ["account", "Account & settings", "people"], ["tagged", "Tagged items", "bookmark"], ["evidence", "Evidence & integrity", "shield"]]],
   ["Communications", [["chats", "Chats", "chat"], ["groups", "Groups", "group"], ["people", "People", "people"], ["calls", "Calls", "phone"], ["calendar", "Calendar", "calendar"], ["timeline", "Timeline", "timeline"]]],
-  ["Content", [["media", "Media", "media"], ["links", "Links", "link"], ["memories", "Memories", "memories"], ["stories", "Stories", "eye"], ["ai", "Bitmoji & AI", "spark"], ["map", "Places", "map"]]],
+  ["Content", [["media", "Media", "media"], ["links", "Links", "link"], ["memories", "Memories", "memories"], ["vault", "My Eyes Only", "lock"], ["stories", "Stories", "eye"], ["ai", "Bitmoji & AI", "spark"], ["map", "Places", "map"]]],
   ["Forensics", [["traces", "Deleted & traces", "ghost"], ["list/saved", "Message lists", "bookmark"], ["recovery", "Media recovery", "download"],
     ["recovered", "Recovered records", "recover"], ["artifacts", "All artifacts", "stack"]]],
 ];
@@ -578,7 +580,8 @@ async function vOverview() {
 function updateNavCounts(o) {
   const set = (id, v, tape) => { const el = $("#n-" + id); if (el) { el.textContent = v ? fmtN(v) : ""; el.classList.toggle("tape", !!tape); } };
   set("chats", o.counts.conversations); set("people", o.counts.users); set("media", o.counts.media_files);
-  set("recovered", (o.messages.deleted || 0) + (o.counts.recovered || 0), true); set("artifacts", o.artifacts.length); set("map", o.counts.locations);
+  // the count beside "Recovered records" is what was recovered about the person; app state and downloaded content are on the page
+  set("recovered", (o.messages.deleted || 0) + (o.counts.recovered_account ?? o.counts.recovered ?? 0), true); set("artifacts", o.artifacts.length); set("map", o.counts.locations);
   const x = o.extra || {};
   set("calls", x.calls, !!x.calls); set("groups", x.groups); set("stories", x.stories); set("memories", x.memories);
   set("list-saved", o.messages.saved);
@@ -982,6 +985,49 @@ function mediaKindNote(m) {          // "Video", "Photo", "2 photos, video": onl
   const n = {}; ts.forEach(t => { n[t] = (n[t] || 0) + 1; });
   return Object.entries(n).map(([t, c]) => c > 1 ? `${c} × ${mtypeLabel(t).toLowerCase()}` : mtypeLabel(t)).join(", ");
 }
+// How long the sender let a snap be looked at (snap record, playback fields).  The record holds the playing time in
+// seconds (field 8) or, instead of it, a mark for no time limit (field 6).  Whether the snap is a photo or a video
+// comes from its media reference.  A record with neither, or with a setting nobody has decoded, is given no reading.
+function playbackNote(m) {
+  const p = m.details && m.details.playback;
+  if (!p || m.kind !== "snap") return null;
+  const len = p.kind === "video" && p.ms ? (p.ms / 1000).toFixed(p.ms % 1000 ? 1 : 0) + " s" : "";
+  if (p.kind === "video") {
+    if (p.no_limit) return { text: (len ? len + ", " : "") + "loops", long: (len ? len + " long, " : "") + "plays again until closed", basis: "INFER",
+      why: "The snap record carries the no-limit mark (playback field 6). On a photo that mark means no time limit; on a video it is read as the setting that repeats it until closed." };
+    if (p.seconds || (p.label === "Plays once")) return { text: (len ? len + ", " : "") + "plays once", long: (len ? len + " long, " : "") + "plays once", basis: "INFER",
+      why: "The snap record stores a playing time (playback field 8) instead of the no-limit mark, read as a video that plays once." };
+    return len ? { text: len, long: len + " long", basis: null, why: "The length of the video (media record). How it plays is not decoded for this record." } : null;
+  }
+  if (p.seconds) return { text: `${p.seconds} s timer`, long: `Shown for ${p.seconds} second${p.seconds === 1 ? "" : "s"}`, basis: "DATA",
+    why: "The sender set this snap to close after that many seconds (snap record, playback field 8). Where the same capture is also a Memory with a timer, the two are equal." };
+  if (p.no_limit) return { text: "no time limit", long: "No time limit", basis: "DATA",
+    why: "The snap record carries the no-limit mark (playback field 6) instead of a number of seconds. Where the same capture is also a Memory whose record stores this, the two agree." };
+  return { text: "", long: "No timer stored", basis: null, quiet: true, why: "The snap record holds neither a number of seconds nor the no-limit mark, so nothing is read into it." };
+}
+// The objects Snapchat's servers hold for a saved snap (media, thumbnail, overlay) and what a fetch found of each.
+function storedObjects(objects) {
+  return h("div", { class: "tablewrap" }, h("table", { class: "t" },
+    h("thead", null, h("tr", null, h("th", null, "Stored object"), h("th", null, "Server copy"), h("th", null, "Key from"), h("th", null, ""))),
+    h("tbody", null, objects.map(o => h("tr", null, h("td", null, o.role, o.size ? h("span", { class: "faint" }, " · " + fmtBytes(o.size)) : null),
+      h("td", null, o.status === "recovered" ? h("span", { class: "chip ok" }, "fetched and decrypted") : h("span", { class: "chip" }, o.status)),
+      h("td", { class: "faint" }, o.key_basis || ""),
+      h("td", null, o.path ? h("a", { class: "btn sm", href: remoteUrl(o.path), target: "_blank" }, o.type === "mp4" ? "Play" : "Open") : null))))));
+}
+// A picture of a saved snap from its fetched objects: the thumbnail, or the media itself when it is a picture.
+function fetchedPicture(objects) {
+  return (objects || []).find(o => o.role === "thumbnail" && o.path) || (objects || []).find(o => o.role === "media" && o.path && ["jpeg", "png", "webp", "gif"].includes(o.type)) || null;
+}
+// A saved photo's viewing time as its Memories record holds it.  "No limit" is the app's own mark.  Three seconds is
+// what the app stores when no timer was chosen, so by itself it does not show that one was.
+function memTimer(r) {
+  if (r.no_limit) return { text: "no limit", why: "Marked as having no time limit in the Memories record (is_infinite_duration)." };
+  const s = +r.duration;
+  if (!(s > 0)) return null;
+  return s === 3
+    ? { text: "3 s (default)", why: "The record holds 3 seconds, the value the app stores when no timer was chosen. It does not show that a timer was set." }
+    : { text: `${s} s timer`, why: "The timer held in the Memories record (duration)." };
+}
 const KIND_HELP = { media: "Sent in the chat from the phone's gallery or files, not taken as a snap (content type 2, EXTERNAL_MEDIA)",
   voice_note: "Chat media whose item is audio (media type AUDIO in the app's own list)", snap: "Taken with the Snapchat camera (content type 0)" };
 
@@ -1001,7 +1047,9 @@ function messageEl(m, isGroup, owner) {
   if (m.quoted) b.append(h("div", { class: "quote" }, h("strong", null, m.quoted.sender + ": "), m.quoted.text));
   else if (m.quoted_server_id) b.append(h("div", { class: "quote" }, "Reply to message #" + m.quoted_server_id + " (not stored on device)"));
   const mk = m.kind === "snap" || m.kind === "media" ? mediaKindNote(m) : "";
-  if (m.kind !== "text") b.append(h("div", { class: "kindline", title: KIND_HELP[m.kind] || null }, icon(kindIcon(m.kind)), kindLabel(m.kind), mk ? h("span", { class: "mkind" }, " · " + mk) : "", m.media_count > 1 && !m._parts && !mk ? ` · ${m.media_count} items` : "",
+  const pb = playbackNote(m);
+  if (m.kind !== "text") b.append(h("div", { class: "kindline", title: KIND_HELP[m.kind] || null }, icon(kindIcon(m.kind)), kindLabel(m.kind), mk ? h("span", { class: "mkind" }, " · " + mk) : "",
+    pb && pb.text ? h("span", { class: "mkind timer", title: pb.why }, " · ", icon("clock"), pb.text) : "", m.media_count > 1 && !m._parts && !mk ? ` · ${m.media_count} items` : "",
     (m.bundle_size || 0) > 1 ? (() => { const n = (m._parts || [m]).length, miss = m.bundle_size - n, known = (m.parts_elsewhere || []).length;
       return ` · one recording in ${m.bundle_size} parts` + (miss ? ` · ${n} stored for this chat` + (known ? `, ${known} known from other chats` : "") + (miss - known > 0 ? `, ${miss - known} not found` : "") : ""); })() : ""));
   const sc = shareCard(m, owner);
@@ -1092,6 +1140,7 @@ async function openMessage(id, drawer, root) {
       replayed.length ? [h("dt", null, "Replayed by"), h("dd", null, users(replayed))] : null,
       mediaKindNote(m) ? [h("dt", null, "Media"), h("dd", null, mediaKindNote(m), d.video_ms ? ` · ${(d.video_ms / 1000).toFixed(1)} s` : "", " ",
         basis((m.media || []).some(x => x.media_type === "video_no_sound") ? "DATA" : "APK"))] : null,
+      playbackNote(m) ? (pb => [h("dt", null, "Viewing time"), h("dd", null, pb.long, " ", basis(pb.basis))])(playbackNote(m)) : null,
       m.captured_ts ? [h("dt", null, "Captured"), h("dd", null, fmtTs(m.captured_ts), " ", basis("DATA"), epochNote(m.captured_ts))] : null)));
   if ((m.memories || []).length) {
     const mm = m.memories;
@@ -1115,12 +1164,15 @@ async function openMessage(id, drawer, root) {
     h("dt", null, "Created"), h("dd", null, fmtTs(m.created_ts), epochNote(m.created_ts)),
     h("dt", null, "First read"), h("dd", null, m.read_ts ? [fmtTs(m.read_ts), epochNote(m.read_ts)] : "—", h("div", { class: "faint", style: "font-size:11.5px" }, "read_timestamp: first read by any participant")),
     h("dt", null, "State"), h("dd", null, m.state || "—", m.release_policy ? " · release " + m.release_policy : ""),
+    playbackNote(m) ? (pb => [h("dt", null, "Viewing time"), h("dd", null, pb.long, " ", basis(pb.basis), h("div", { class: "faint", style: "font-size:11.5px" }, pb.why))])(playbackNote(m)) : null,
     m.encryption ? [h("dt", null, "E2E envelope"), h("dd", null, h("span", { class: "mono" }, m.encryption), h("div", { class: "faint", style: "font-size:11.5px" }, "Content is stored decrypted; envelope kept for reference."))] : null,
     m.text ? [h("dt", null, "Text"), h("dd", null, m.text)] : (m.summary ? [h("dt", null, "Summary"), h("dd", null, m.summary)] : null))));
   if (m.recovery_status !== "live") {
-    els.push(sec("Recovery", h("p", { class: "note" }, m.recovery_status === "deleted" ? "This record no longer exists in the live database. It was rebuilt from deleted SQLite space." : "An earlier stored version of a message that still exists; its text differs from the live row."),
+    els.push(sec("Recovery", h("p", { class: "note" }, m.recovery_status === "deleted" ? "This record no longer exists in the live database. It was rebuilt from deleted SQLite space." : "An earlier stored copy of a message whose row still exists: its content was later replaced (a deleted message leaves an empty record in its place). The words below are what the row held before."),
       h("dl", { class: "kv" }, h("dt", null, "Found in"), h("dd", null, originLabel(m.origin), h("div", { class: "mono faint", style: "font-size:11.5px" }, m.origin)), h("dt", null, "Confidence"), h("dd", null, m.confidence, h("div", { class: "faint", style: "font-size:11.5px" }, CONF_HELP[m.confidence] || "")),
         d.recovery?.versions ? [h("dt", null, "Copies found"), h("dd", null, d.recovery.versions)] : null,
+        d.recovery?.states?.length ? [h("dt", null, "Copies found"), h("dd", null, `${d.recovery.copies} with these words, in ${d.recovery.states.length} state${d.recovery.states.length > 1 ? "s" : ""} of the row`,
+          h("ul", { class: "copylist" }, d.recovery.states.map(c => h("li", null, h("span", null, String(c.state || "").toLowerCase(), c.created_ts ? " · " + fmtTs(+c.created_ts) : "", c.server_message_id ? ` · server number ${c.server_message_id}` : " · not yet numbered by the server"), " ", provBtn(c.location)))))] : null,
         d.recovery?.live_text !== undefined ? [h("dt", null, "Live text now"), h("dd", null, d.recovery.live_text || "(none)")] : null)));
   }
   if (m.removal) {
@@ -1344,7 +1396,7 @@ function shareBox(query) {
 }
 
 // ------------------------------------------------------------------ memories / places (artifact-backed)
-let MEM = { meo: false, loc: false, sent: false, q: "", cc: "", from: "", to: "", focus: null };      // from, to: days, as in the date filter
+let MEM = { meo: false, loc: false, sent: false, fav: false, file: false, got: false, q: "", cc: "", from: "", to: "", focus: null };      // from, to: days, as in the date filter
 function fmtInZone(ms, tz) {           // the time where the Memory was made, in the zone the app stored with it
   if (!ms || !tz) return null;
   try { return dateFmt("zoned", tz).format(new Date(ms)); }
@@ -1368,14 +1420,23 @@ async function vMemories() {
   const cat = await api("/api/artifacts");
   if (!cat.items.find(a => a.name === "memories")) return page(head("Memories", "Snaps the owner saved to Memories."), h("div", { class: "empty-state" }, h("h3", null, "No memories in this case"), "memories.db was not present or could not be parsed. See Evidence & integrity for the parser log."));
   const d = await api("/api/memories");
+  const srv = d.server || { objects: 0, fetched: 0, gone: 0 }, srvLeft = srv.objects - srv.fetched - srv.gone;
+  const got = r => (r.objects || []).some(o => o.role === "media" && o.status === "recovered");
   const q = MEM.q.trim().toLowerCase();
   const from = MEM.from ? dayStartMs(MEM.from) : null, to = MEM.to ? dayEndMs(MEM.to) : null;
   const keep = r => (!MEM.focus || r.snap_id === MEM.focus) && (!MEM.meo || r.my_eyes_only) && (!MEM.loc || r.place) && (!MEM.sent || r.sent.length)
+    && (!MEM.fav || r.favorite) && (!MEM.file || (r.files || []).length) && (!MEM.got || got(r))
     && (!MEM.cc || (r.place && r.place.cc === MEM.cc)) && (from === null || r.captured_ts >= from) && (to === null || r.captured_ts <= to)
     && (!q || [r.place && r.place.label, r.time_zone, r.type, r.device && r.device.app, r.device && r.device.model,
       r.latitude != null ? `${r.latitude}, ${r.longitude}` : ""].some(v => String(v || "").toLowerCase().includes(q)));
   const rows = d.rows.filter(keep);
-  const meoN = d.rows.filter(r => r.my_eyes_only).length, locN = d.rows.filter(r => r.place).length;
+  // in the vault now: a snap moved into it leaves its original row behind, marked deleted, which is not an item
+  const meoN = d.rows.filter(r => r.my_eyes_only && !r.marked_deleted).length, locN = d.rows.filter(r => r.place).length;
+  const favN = d.rows.filter(r => r.favorite).length, fileN = d.rows.filter(r => (r.files || []).length).length, gotN = d.rows.filter(got).length;
+  // How a Memory plays: a photo's stored viewing time (see memTimer); a video's length and whether it repeats.
+  const memTime = r => r.media_type === 0 ? (memTimer(r) || { text: "" }).text
+    : +r.duration > 0 ? (+r.duration).toFixed(1) + " s" + (r.no_limit ? ", loops" : "") : "";
+  const memWhy = r => r.media_type === 0 ? (memTimer(r) || {}).why || null : null;
   const away = (d.away && d.away.periods) || [];
   const awayBox = away.length ? h("section", { class: "awaybox" },
     h("h2", null, "Time away from home"),
@@ -1397,42 +1458,72 @@ async function vMemories() {
     searchBox(MEM.q, v => { MEM.q = v; route(); }, "Place, coordinates, time zone, app", 240), ccSel,
     dateRange({ value: { from: MEM.from, to: MEM.to }, onchange: v => { MEM.from = v.from; MEM.to = v.to; route(); } }),
     toggle("sent", "Also sent as a snap", "Memories whose capture was also sent in a chat"), toggle("loc", "With a place"), toggle("meo", "My Eyes Only"),
+    favN ? toggle("fav", `Favourites (${fmtN(favN)})`, "Memories the account holder marked as a favourite (memories_snap.is_favorite)") : null,
+    fileN ? toggle("file", `File on the device (${fmtN(fileN)})`, "Memories whose picture or video is cached on the phone") : null,
+    gotN ? toggle("got", `Fetched from the servers (${fmtN(gotN)})`, "Memories whose photo or video was fetched from Snapchat's servers and decrypted") : null,
     MEM.focus ? h("button", { class: "chip accent", onclick: () => { MEM.focus = null; route(); } }, "One Memory shown · show all ", icon("x")) : null,
-    clearFilters(!!(MEM.q || MEM.cc || MEM.from || MEM.to || MEM.sent || MEM.loc || MEM.meo), () => { Object.assign(MEM, { q: "", cc: "", from: "", to: "", sent: false, loc: false, meo: false, focus: null }); route(); }),
+    clearFilters(!!(MEM.q || MEM.cc || MEM.from || MEM.to || MEM.sent || MEM.loc || MEM.meo || MEM.fav || MEM.file || MEM.got), () => { Object.assign(MEM, { q: "", cc: "", from: "", to: "", sent: false, loc: false, meo: false, fav: false, file: false, got: false, focus: null }); route(); }),
     h("span", { class: "faint", style: "margin-left:auto" }, `${fmtN(rows.length)} of ${fmtN(d.total)}`),
     h("a", { class: "btn", href: "#/artifacts/memories" }, icon("stack"), "Open as table"));
   const tr = r => {
     const local = fmtInZone(r.captured_ts, r.time_zone);
     return h("tr", { class: "clickable" + (MEM.focus === r.snap_id ? " focus" : ""), onclick: () => sheet("Memory record", provLine(r.source), kvTable({
         "Captured (UTC)": fmtTs(r.captured_ts), "Captured (local)": local ? `${local} · ${r.time_zone}` : "", "Saved to Memories": r.saved_ts ? fmtTs(+r.saved_ts) : "",
-        "Type": r.type, "Length": +r.duration > 0 && r.media_type !== 0 ? (+r.duration).toFixed(1) + " s" : "", "Size": r.width ? `${r.width}×${r.height}` : "",
+        "Type": r.type, [r.media_type === 0 ? "Viewing time" : "Length"]: memTime(r), "Size": r.width ? `${r.width}×${r.height}` : "",
         "Place": r.place ? (r.place.label || "") : "", "Coordinates": r.latitude ? `${r.latitude}, ${r.longitude}` : "",
         "App that wrote the record": r.device ? `Snapchat ${r.device.app} · Android ${r.device.android} · ${r.device.model}` : "",
-        "My Eyes Only": r.my_eyes_only ? "Yes" : "No", "From the camera roll": r.camera_roll ? "Has a camera-roll id" : "", "Snap ID": r.snap_id || "" }),
-        r.sent.length ? h("p", null, sentChip(r.sent), " Same capture sent as a snap") : null) },
+        "My Eyes Only": r.my_eyes_only ? "Yes" : "No", "Favourite": r.favorite ? "Yes" : "", "Marked deleted": r.marked_deleted ? "Yes (the app keeps the row of a snap moved to My Eyes Only)" : "",
+        "From the camera roll": r.camera_roll ? "Has a camera-roll id" : "", "Snap ID": r.snap_id || "" }),
+        r.sent.length ? h("p", null, sentChip(r.sent), " Same capture sent as a snap") : null,
+        (r.objects || []).length ? storedObjects(r.objects) : h("p", { class: "faint" }, "The record holds no server address for this Memory."),
+        (p => p ? h("img", { class: "vfull", src: serverThumbUrl(p.path), alt: "This Memory, fetched from the servers and decrypted" }) : null)(fetchedPicture(r.objects)),
+        (r.files || []).map(f => h("div", { class: "memfile" }, f.type === "mp4" ? videoThumb(fileUrl(f.relpath), f.relpath.split("/").pop()) : h("img", { src: thumbUrl(f.relpath), alt: "The file cached on the phone for this Memory", loading: "lazy" }),
+          h("div", null, h("div", null, "Cached on the phone ", basis(f.basis)), h("div", { class: "faint", style: "font-size:12px" }, f.how), h("div", { class: "mono faint", style: "font-size:11px;overflow-wrap:anywhere" }, f.relpath), provBtn(f.relpath, "File record"))))) },
       h("td", { class: "nowrap" }, local ? h("span", { title: "Local time where it was made (" + r.time_zone + "); UTC " + fmtTs(r.captured_ts) }, local) : fmtTs(r.captured_ts),
         local ? h("div", { class: "faint", style: "font-size:11.5px" }, r.time_zone) : null),
-      h("td", null, r.type || ""), h("td", { class: "num" }, +r.duration > 0 && r.media_type !== 0 ? (+r.duration).toFixed(1) + " s" : ""),
+      h("td", null, h("div", { class: "memtype" }, (r.files || []).length ? h("img", { class: "memthumb", src: thumbUrl(r.files[0].relpath), alt: "", loading: "lazy", title: "Cached on the phone" })
+        : (p => p ? h("img", { class: "memthumb", src: serverThumbUrl(p.path), alt: "", loading: "lazy", title: "Fetched from the servers and decrypted" }) : null)(fetchedPicture(r.objects)), r.type || "")),
+      h("td", { class: "num nowrap", title: memWhy(r) }, memTime(r)),
       h("td", null, r.place ? [r.place.label || h("span", { class: "faint" }, "no listed town nearby"), " ", basis("INFER"),
         h("div", { class: "coord" }, h("span", { class: "mono" }, `${(+r.latitude).toFixed(5)}, ${(+r.longitude).toFixed(5)}`), " ", basis("DATA"), " ",
           copyBtn(`${r.latitude}, ${r.longitude}`, "Copy coordinates"))]
         : h("span", { class: "faint", title: "The Memory record holds no coordinates (has_location is 0)" }, "no location stored")),
       h("td", null, sentChip(r.sent)),
       h("td", { class: "faint nowrap" }, r.device ? `Snapchat ${r.device.app}` : ""),
-      h("td", null, r.my_eyes_only ? h("span", { class: "chip warn" }, "My Eyes Only") : ""));
+      h("td", null, h("div", { class: "sigs" }, r.my_eyes_only ? h("span", { class: "chip warn" }, "My Eyes Only") : null, r.favorite ? h("span", { class: "chip" }, "Favourite") : null,
+        got(r) ? h("span", { class: "chip ok", title: "The photo or video was fetched from Snapchat's servers and decrypted with the key in this record" }, "server copy") : null,
+        r.marked_deleted ? h("span", { class: "chip", title: "The record is marked deleted. The app does this to the original of a snap it copied into My Eyes Only: the copy is the item, this row is what was left behind." }, "original, marked deleted") : null)));
   };
   const table = h("div", { class: "tablewrap" }, h("table", { class: "t" },
-    h("thead", null, h("tr", null, h("th", null, "Captured"), h("th", null, "Type"), h("th", { class: "num" }, "Length"), h("th", null, "Place"), h("th", null, "Sent"), h("th", null, "App"), h("th", null, ""))),
+    h("thead", null, h("tr", null, h("th", null, "Captured"), h("th", null, "Type"), h("th", { class: "num", title: "A photo's stored viewing time; a video's length" }, "Timer / length"), h("th", null, "Place"), h("th", null, "Sent"), h("th", null, "App"), h("th", null, ""))),
     rows.length ? bodyOf(rows, tr, "Memories") : h("tbody", null, h("tr", null, h("td", { colspan: 7, class: "faint", style: "padding:18px" }, "No Memory matches these filters.")))));
-  const files = await api("/api/media", { area: "Memories", limit: 120 });
-  const grid = h("div", { class: "grid" }, files.items.filter(it => ["jpeg", "png", "webp", "mp4"].includes(it.type)).map(it => h("div", { class: "tile", role: "button", tabindex: 0, onclick: () => mediaSheet(it) },
+  const files = await api("/api/media", { area: "Memories", limit: 240 });
+  const mf = await api("/api/memory_files");
+  const link = Object.fromEntries((mf.files || []).map(f => [f.relpath, f]));
+  const belongs = it => {               // what a cached file belongs to, or why it has no record
+    const f = link[it.relpath];
+    if (!f) return h("div", { class: "faint" }, it.type + " · " + fmtBytes(it.size));
+    if (f.state === "linked") return h("div", null, f.captured_ts ? "Memory of " + fmtTs(f.captured_ts, false) : "Linked to a Memory", " ", basis(f.basis));
+    if (f.role !== "media") return h("div", { class: "faint" }, f.role + " · " + fmtBytes(it.size));
+    return h("div", { class: "faint", title: f.how || "" }, f.state === "several" ? `fits ${f.candidates} Memories` : "no record fits");
+  };
+  const open = it => { const f = link[it.relpath]; if (f && f.state === "linked") { MEM.focus = f.snap_id; route(); } else mediaSheet(it); };
+  const grid = h("div", { class: "grid" }, files.items.filter(it => ["jpeg", "png", "webp", "mp4"].includes(it.type)).map(it => h("div", { class: "tile", role: "button", tabindex: 0,
+    title: (link[it.relpath] && link[it.relpath].how) || "", onclick: () => open(it), onkeydown: e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(it); } } },
     h("div", { class: "im" }, it.type !== "mp4" ? h("img", { src: thumbUrl(it.relpath), loading: "lazy", alt: "" }) : videoPoster(fileUrl(it.relpath))),
-    h("div", { class: "cap" }, h("div", { style: "font-weight:600" }, it.relpath.split("/")[2].replace("memories_", "")), h("div", { class: "faint" }, it.type + " · " + fmtBytes(it.size))))));
-  return page(head("Memories", `${fmtN(d.total)} saved snaps · ${fmtN(locN)} with a place · ${fmtN(d.sent_count)} also sent as snaps · ${fmtN(meoN)} in My Eyes Only.`),
+    h("div", { class: "cap" }, h("div", { style: "font-weight:600" }, it.relpath.split("/")[2].replace("memories_", "")), belongs(it)))));
+  const fetchBtn = srvLeft > 0 ? h("button", { class: "btn", type: "button", onclick: async () => {
+    if (await startFetch({ scope: "memories" }, `the ${fmtN(srvLeft)} stored object${srvLeft === 1 ? "" : "s"} of saved snaps that ${srvLeft === 1 ? "has" : "have"} not been fetched`)) onDownloaded(() => { if (location.hash.startsWith("#/memories")) route(); }); } },
+    icon("cloud"), "Fetch from Snapchat's servers") : null;
+  return page(head("Memories", `${fmtN(d.total)} saved snaps · ${fmtN(locN)} with a place · ${fmtN(d.sent_count)} also sent as snaps · ${fmtN(favN)} favourites · ${fmtN(meoN)} in My Eyes Only.`, fetchBtn),
+    meoN ? h("p", { class: "holderline" }, icon("lock"), h("a", { href: "#/vault" }, `My Eyes Only: ${fmtN(meoN)} saved snap${meoN === 1 ? "" : "s"}, the vault record and its passcode`)) : null,
+    srv.objects ? h("p", { class: "holderline" }, icon("cloud"), `Server copies: ${fmtN(srv.fetched)} of ${fmtN(srv.objects)} stored objects fetched and decrypted` + (srv.gone ? ` · ${fmtN(srv.gone)} no longer on the servers` : "") + (srvLeft > 0 ? ` · ${fmtN(srvLeft)} not asked for` : "") + ".") : null,
     awayBox, filters, table,
     h("h2", null, "Memories media on the device"),
     grid.children.length
-      ? h("p", { class: "note" }, "Locally cached memories photos, videos, thumbnails and overlays. Snapchat names these files with an internal id that this version of the tool cannot yet tie to an individual memory record, so they are shown separately rather than guessed.")
+      ? h("p", { class: "note" }, "Photos, videos, thumbnails and overlays of Memories that are cached on the phone. Snapchat names these files with an internal id that is not derived from any identifier of a record. ",
+        mf.total ? `A media file is tied to its record by what the record stores: the size of the encrypted object on the server, the kind and the picture size. ${fmtN(mf.linked)} of ${fmtN(mf.total)} media files fit exactly one record` + (mf.confirmed ? `, ${fmtN(mf.confirmed)} confirmed by the SHA-256 of a copy fetched from the servers` : "") + `; ${fmtN(mf.several)} fit more than one and ${fmtN(mf.none)} fit none, and are not linked. ` : "",
+        mf.total ? basis("INFER") : null)
       : h("p", { class: "faint" }, "No Memories photos or videos are cached on this device; Snapchat keeps Memories on its servers and caches only what was opened recently."),
     grid.children.length ? grid : null);
 }
@@ -1466,7 +1557,8 @@ async function vLinks() {
   if (!d.links.length) return page(head("Links", intro), h("div", { class: "empty-state" }, h("h3", null, "No links in this case"), h("p", null, "No chat message holds a web address.")));
   const people = [...new Map(d.links.map(l => [l.sender.id, l.sender])).values()].sort((a, b) => (a.name || "").localeCompare(b.name || ""));
   const grid = h("div", { class: "linkgrid" }), count = h("span", { class: "faint" });
-  const tile = dom => { let x = 0; for (const c of dom) x = (x * 31 + c.charCodeAt(0)) % 360; return `hsl(${x} 42% 42%)`; };
+  // one colour per site; dark enough that the white letter on it keeps 4.5 to 1 at every hue (yellow and green are the light ones)
+  const tile = dom => { let x = 0; for (const c of dom) x = (x * 31 + c.charCodeAt(0)) % 360; return `hsl(${x} 45% 30%)`; };
   const card = l => h("article", { class: "linkcard" + (l.recovery_status !== "live" ? " recovered" : "") },
     h("div", { class: "lc-top" }, h("span", { class: "lc-tile", style: "background:" + tile(l.domain || "?") }, (l.domain || "?").slice(0, 1).toUpperCase()),
       h("div", { class: "lc-site" }, h("b", null, l.domain || "link"), h("div", { class: "faint" }, fmtTs(l.ts))),
@@ -1642,13 +1734,29 @@ async function vRecovered() {
         : [h("p", { class: "faint" }, "No record matches.")]));
     if (!q) rowsBox.scrollIntoView({ behavior: SMOOTH, block: "start" });
   };
-  const sumT = h("div", { class: "tablewrap" }, h("table", { class: "t" }, h("thead", null, h("tr", null, h("th", null, "Database"), h("th", null, "Table"), h("th", null, "Status"), h("th", { class: "num" }, "Rows"))),
-    h("tbody", null, d.summary.map(r => h("tr", { class: "clickable", onclick: () => loadRows(r.db, r.tbl, r.status) },
+  // Tables are listed by what they are about: the account holder's data first and open, the app's own bookkeeping
+  // and the content it downloaded after it and folded.  Every row stays counted and one click away.
+  const groupT = rows => h("div", { class: "tablewrap" }, h("table", { class: "t" }, h("thead", null, h("tr", null, h("th", null, "Database"), h("th", null, "Table"), h("th", null, "Status"), h("th", { class: "num" }, "Rows"))),
+    h("tbody", null, rows.map(r => h("tr", { class: "clickable", tabindex: 0, onkeydown: e => { if (e.key === "Enter") loadRows(r.db, r.tbl, r.status); }, onclick: () => loadRows(r.db, r.tbl, r.status) },
       h("td", { class: "mono" }, r.db), h("td", null, r.tbl), h("td", null, h("span", { class: "chip " + (r.status === "deleted" ? "tape" : "warn") }, r.status)), h("td", { class: "num" }, fmtN(r.n)))))));
+  const groups = (d.groups || []).map(g => h("details", { class: "recgroup", open: g.id === "account" || g.id === "other" },
+    h("summary", null, h("span", { class: "rg-t" }, g.title), h("span", { class: "rg-n" }, `${fmtN(g.rows)} rows in ${fmtN(g.tables)} table${g.tables === 1 ? "" : "s"}`)),
+    h("p", { class: "faint rg-note" }, g.note), groupT(d.summary.filter(r => r.group === g.id))));
+  const allRows = (d.groups || []).reduce((a, g) => a + g.rows, 0), acct = (d.groups || []).find(g => g.id === "account");
+  // What this import did not search is said where the results are read, not only in the import log.
+  const lo = (d.left_out && d.left_out.tables) || [];
+  const leftOut = lo.length ? h("div", { class: "note", style: "margin:0 0 12px" }, h("strong", null, `${fmtN(lo.length)} content table${lo.length === 1 ? " was" : "s were"} not searched for deleted rows. `),
+    "They hold content the app downloaded to offer (publisher stories, Discover cards, lens lists): most of the deleted rows on a phone and most of the search time, and no record of what anyone did. ",
+    "A deep import searches them too (tick “Also search very large databases and downloaded content” when importing, or use --deep).",
+    h("details", { class: "more" }, h("summary", null, "Tables not searched"), h("div", { class: "mono", style: "font-size:12px;columns:2 320px" }, lo.map(([db, t]) => h("div", null, `${db} · ${t}`))))) : null;
+  const sumT = groups.length ? h("div", null, groups) : h("p", { class: "faint" }, "No row was recovered in the other databases.");
   return page(head("Recovered records", "Rows rebuilt from deleted SQLite space: old WAL frames (including earlier WAL generations), freelist pages, and free blocks inside live pages. Deleted = no longer in the live table; superseded = an older version of a row that still exists."),
     h("div", { class: "note" }, h("strong", null, "Confidence. "), "High: ", CONF_HELP.high, " Medium: ", CONF_HELP.medium, " Low: ", CONF_HELP.low, " Every row keeps its exact frame or page location."),
     h("h2", null, "Recovered chat messages"), msgT, h("p", null, h("a", { href: "#/chats" }, "Browse them in context"), " — recovered bubbles appear in their conversation with a hatched, dashed outline."),
-    h("h2", null, "Other recovered rows by database"), h("p", { class: "faint" }, "Select a row to list the recovered records of that table."), sumT, rowsBox);
+    h("h2", null, "Recovered rows in the other databases"),
+    h("p", { class: "faint", style: "max-width:86ch" }, allRows ? `${fmtN(allRows)} rows in all, ${fmtN(acct ? acct.rows : 0)} of them account data. ` : "",
+      "Tables are grouped by what they hold, account data first. Select a table to list its recovered records."),
+    leftOut, sumT, rowsBox);
 }
 
 // ------------------------------------------------------------------ artifacts
@@ -1868,16 +1976,22 @@ function helpSheet() {
   sheet("How to read this tool",
     h("div", null, h("h4", { class: "lbl" }, "Recovered material"), h("div", { class: "glossary" },
       ...row(h("span", { class: "stamp" }, "RECOVERED"), "The record is no longer in the live database. It was rebuilt from deleted space. This shows that it is gone, not who or what removed it."),
-      ...row(h("span", { class: "stamp" }, "EARLIER VERSION"), "An older stored version of a record that still exists; something in it changed."),
+      ...row(h("span", { class: "stamp" }, "EARLIER VERSION"), "An older stored copy of a record whose row still exists. A deleted message leaves an empty record in its place: the earlier copy holds the words. Several copies with the same words are one message, each copy named in its record."),
       ...row(h("span", { class: "chip tape" }, "12"), "Orange always and only marks recovered material or a count of it."))),
     h("div", null, h("h4", { class: "lbl" }, "Messages"), h("div", { class: "glossary" },
       ...row(h("span", null, icon("camera"), " Snap"), "Taken with the Snapchat camera. The type after it (Photo, Video, Video, no sound) comes from the media's own record."),
       ...row(h("span", null, icon("image"), " Gallery media"), "A photo or video sent in the chat from the phone, not taken as a snap."),
       ...row(h("span", null, icon("mic"), " Voice note"), "Chat media whose item is audio."),
+      ...row(h("span", null, icon("clock"), " 5 s timer"), "How long the sender let a photo be looked at: 1 to 10 seconds, or no time limit. A video shows its length and whether it loops."),
+      ...row(h("span", { class: "emo" }, "\u2764"), "A built-in reaction stores only a type number. Type 1 is the heart; any other type is shown by its number, never guessed."),
       ...row(h("span", { class: "unopened-mark" }, "not opened"), "A snap the owner received and never opened on this account."),
       ...row(h("span", { class: "unopened-mark soft" }, "no open recorded"), "A snap the owner sent, or a recovered copy, with no open stored. The phone learns of the other person's open only by syncing, so this does not prove it was never opened."),
       ...row(h("strong", null, "Saved to Memories as well"), "A Memory has the same capture time as this snap, to the millisecond: the same capture, also kept in Memories."),
       ...row(h("span", null, icon("pin")), "Pinned to the top of the chat list. Older copies of a chat's record can also show that it was pinned or cleared before."))),
+    h("div", null, h("h4", { class: "lbl" }, "My Eyes Only"), h("div", { class: "glossary" },
+      ...row(h("span", null, icon("lock"), " Vault record"), "The passcode hash, the master key and its IV, with every copy found: in the table, in the write-ahead log, in released space. Shown masked; each reveal is written to the custody log."),
+      ...row(h("strong", null, "Passcode"), "Four digits, or a passphrase of 16 or more characters. Every four-digit code can be tried on this computer in seconds. A passphrase cannot be searched: save the hash for password-recovery software, or check one you were given."),
+      ...row(h("strong", null, "Items"), "The passcode guards the app's screen, not the files. The master key lies beside the hash, so every item's key is unwrapped and the item can be fetched from the servers and decrypted."))),
     h("div", null, h("h4", { class: "lbl" }, "Where a recovered record was found"), h("div", { class: "glossary" }, ...Object.entries(ORIGINS).filter(([k]) => k !== "live").flatMap(([, v]) => row(h("strong", null, v[0]), v[1])))),
     h("div", null, h("h4", { class: "lbl" }, "How a meaning was established"), h("div", { class: "glossary" }, ...Object.entries(BASIS_HELP).flatMap(([k, v]) => row(basis(k), v)))),
     h("div", null, h("h4", { class: "lbl" }, "Trace"), h("p", { style: "margin:0;font-size:13px" }, "Every item has a Trace button. It shows the evidence file and its hashes, the raw record re-read from the evidence (or the exact bytes for a recovered record), a query to reproduce it, and a citation.")),
